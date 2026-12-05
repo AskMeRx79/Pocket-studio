@@ -72,6 +72,10 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
 .ab button.on{background:#fff;color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.1)}
 .mini{font-size:11px;font-weight:600;color:var(--mute);display:flex;flex-direction:column;align-items:center;gap:3px;flex:none}
 .hidden{display:none!important}
+.jog{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin-top:8px}
+.jog button{border:1px solid var(--line);background:#f6f5f2;border-radius:10px;padding:9px 0;font:inherit;font-size:14px;font-weight:600;color:var(--ink);cursor:pointer}
+.jog button:active{background:var(--acc-soft);border-color:var(--acc)}
+#wave.drag{cursor:grabbing}
 #busy{position:fixed;inset:0;background:rgba(250,249,247,.7);display:flex;align-items:center;justify-content:center;z-index:20;font-weight:600}
 </style>
 </head>
@@ -97,6 +101,13 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
     <div class="card">
       <div class="row" style="margin-bottom:8px"><strong id="fname" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></strong><span class="muted" id="time">0:00 / 0:00</span></div>
       <canvas id="wave"></canvas>
+      <div class="jog">
+        <button data-j="start" aria-label="Back to start">⏮</button>
+        <button data-j="-10">−10s</button>
+        <button data-j="-5">−5s</button>
+        <button data-j="5">+5s</button>
+        <button data-j="10">+10s</button>
+      </div>
       <div class="stats">
         <div class="stat"><small id="oLabel">Original</small><b id="oL">–</b><small id="oP">peak –</small></div>
         <div class="stat" id="mStat" style="cursor:pointer"><small>Master <span id="mTag" class="tag">–</span></small><b id="mL">–</b><small id="mP">peak –</small></div>
@@ -957,10 +968,26 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   sizeCanvases();
 });
 const wv = $('#wave');
-const seekEv = e => { if (!buf) return; const r = wv.getBoundingClientRect(); seek((e.clientX - r.left)/r.width*dur()); };
-wv.addEventListener('pointerdown', seekEv);
+// drag along the waveform to scrub; playback pauses while dragging and resumes where you let go
+let drag = null;
+const tAt = e => { const r = wv.getBoundingClientRect(); return clamp((e.clientX - r.left)/r.width, 0, 1)*dur(); };
+wv.addEventListener('pointerdown', e => {
+  if (!buf) return; e.preventDefault(); try { wv.setPointerCapture(e.pointerId); } catch(_){}
+  drag = { was: playing }; if (playing) pause(); offset = tAt(e); wv.classList.add('drag');
+});
+wv.addEventListener('pointermove', e => { if (drag) offset = tAt(e); });
+const endDrag = e => { if (!drag) return; offset = tAt(e); const was = drag.was; drag = null; wv.classList.remove('drag'); savePos(); if (was) play(); };
+wv.addEventListener('pointerup', endDrag); wv.addEventListener('pointercancel', endDrag);
+const jump = j => { if (!buf) return; if (j === 'start') seek(0); else seek(pos() + (+j)); savePos(); };
+document.querySelectorAll('.jog button').forEach(b => b.onclick = () => jump(b.dataset.j));
 window.addEventListener('resize', sizeCanvases);
-document.addEventListener('keydown', e => { if (e.code==='Space' && buf && e.target.tagName!=='INPUT'){ e.preventDefault(); playing ? pause() : play(); } });
+document.addEventListener('keydown', e => {
+  if (!buf || e.target.tagName==='INPUT' || e.target.tagName==='SELECT') return;
+  if (e.code==='Space'){ e.preventDefault(); playing ? pause() : play(); }
+  else if (e.code==='ArrowLeft'){ e.preventDefault(); jump(e.shiftKey ? '-10' : '-5'); }
+  else if (e.code==='ArrowRight'){ e.preventDefault(); jump(e.shiftKey ? '10' : '5'); }
+  else if (e.code==='Home'){ e.preventDefault(); jump('start'); }
+});
 
 buildUI();
 try { ensureCtx(); } catch(e){}
