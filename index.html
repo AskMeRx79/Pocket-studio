@@ -75,6 +75,15 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
 .hidden{display:none!important}
 #recBtn{color:var(--bad);border-color:#f3c7c7}
 #recBtn.on{background:var(--bad);color:#fff;border-color:var(--bad)}
+.tempo{margin-top:10px;display:grid;gap:6px}
+.trow{display:flex;align-items:center;gap:6px}
+.trow .muted{flex:none}
+.trow .tb{padding:9px 8px;min-width:38px}
+.trow input{width:84px;text-align:center;font:inherit;font-size:16px;font-weight:700;padding:8px 4px;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink);font-variant-numeric:tabular-nums}
+.trow3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.tb{border:1px solid var(--line);background:#f6f5f2;border-radius:10px;padding:9px 12px;font:inherit;font-size:14px;font-weight:600;color:var(--ink);cursor:pointer;min-width:42px}
+.tb.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.tb:active{background:var(--acc-soft)}
 .jog{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin-top:8px}
 .jog button{border:1px solid var(--line);background:#f6f5f2;border-radius:10px;padding:9px 0;font:inherit;font-size:14px;font-weight:600;color:var(--ink);cursor:pointer}
 .jog button:active{background:var(--acc-soft);border-color:var(--acc)}
@@ -112,6 +121,10 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
         <button data-j="5">+5s</button>
         <button data-j="10">+10s</button>
       </div>
+      <div class="tempo">
+        <div class="trow"><span class="muted">Tempo</span><button class="tb" id="bpmDown" aria-label="Slower">−</button><input id="bpm" type="number" inputmode="decimal" min="40" max="240" step="0.1"><button class="tb" id="bpmUp" aria-label="Faster">+</button><span class="muted">BPM</span><span style="flex:1"></span><button class="tb" id="bpmHalf" aria-label="Half tempo">½</button><button class="tb" id="bpmDbl" aria-label="Double tempo">×2</button></div>
+        <div class="trow3"><button class="tb" id="tapBtn">Tap</button><button class="tb" id="detBtn">Detect</button><button class="tb" id="clickBtn">♪ Click</button></div>
+      </div>
       <div class="stats">
         <div class="stat"><small id="oLabel">Original</small><b id="oL">–</b><small id="oP">peak –</small></div>
         <div class="stat" id="mStat" style="cursor:pointer"><small>Master <span id="mTag" class="tag">–</span></small><b id="mL">–</b><small id="mP">peak –</small></div>
@@ -122,7 +135,7 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
     <div class="card hidden" id="tracksCard">
       <div class="row"><h3 style="margin:0;font-size:15px">Tracks</h3><button class="btn" id="addTracks" style="padding:8px 12px">+ Add</button></div>
       <button class="btn big" id="recBtn" style="margin-top:10px">● Record</button>
-      <p class="muted" id="recHelp" style="margin:6px 0 0">Wear headphones. Recording starts from the playhead, after a 3-2-1.<span id="recT" style="float:right;color:var(--bad);font-weight:700"></span></p>
+      <p class="muted" id="recHelp" style="margin:6px 0 0">Wear headphones. One bar of count-in at the song tempo, then recording starts from the playhead. Turn on ♪ Click to keep time.<span id="recT" style="float:right;color:var(--bad);font-weight:700"></span></p>
       <div id="trackList"></div>
       <p class="muted" style="margin:10px 0 0">M = mute · S = solo. Each track gets its own sound; the tabs below master the whole mix.</p>
     </div>
@@ -234,6 +247,7 @@ const DEFAULTS = {
   analog:{on:false, type:'tape', drive:30, mix:40, warmth:30},
   genre: '',
   mode: 'single',
+  bpm: 90, phase: 0, click: false, bpmLocked: false,
   tracks: [],
   width: 100,
   verb:  {on:false, mix:12, decay:1.6},
@@ -568,6 +582,7 @@ async function loadFile(file, restoring){
   fileBase = file.name.replace(/\.[^.]+$/,'');
   $('#fname').textContent = file.name; $('#xName').value = fileBase + '_master';
   showUI(); sizeCanvases(); computePeaks();
+  if (!S.bpmLocked) runDetect(false);
   busy('Measuring…');
   origL = await measureLUFS(buf); origP = peakDb(buf);
   busy(); readouts(); measure();
@@ -604,7 +619,7 @@ async function addTracks(files){
       tracks.push({id, buf: b});
     } catch(e){ alert('Could not read ' + f.name + '. Try WAV or MP3.'); }
   }
-  busy(); save(); tracksUpdated();
+  busy(); save(); tracksUpdated(); if (!S.bpmLocked) runDetect(false);
 }
 async function restoreTracks(){
   ensureCtx(); const keep = [];
@@ -699,9 +714,11 @@ async function startRecording(){
   let m; try { await ctx.resume(); m = await micNode(); }
   catch(e){ try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch(_){} showUI(); alert('Microphone not available. Allow microphone access for this site and try again.'); return; }
   rec = m; rec.pos = buf ? offset : 0;
-  for (const n of [3,2,1]){ busy('Recording in ' + n + '…'); await new Promise(r => setTimeout(r, 700)); }
+  const spb = 60/S.bpm, t0 = ctx.currentTime + 0.2, go = t0 + 4*spb;
+  for (let i=0;i<4;i++){ clickSound(t0 + i*spb, i === 0); setTimeout(() => busy('Recording in ' + (4-i) + '…'), Math.max(0, (t0 + i*spb - ctx.currentTime)*1000)); }
+  await new Promise(r => setTimeout(r, Math.max(0, (go - ctx.currentTime - 0.08)*1000)));
   busy();
-  if (buf) play(); else { startAt = ctx.currentTime + 0.03; offset = 0; }
+  if (buf) play(go); else { startAt = go; offset = 0; }
   rec.startFrame = Math.round(startAt*ctx.sampleRate); rec.setOn(true);
   $('#recBtn').classList.add('on'); $('#recBtn').textContent = '■ Stop recording';
   recTick();
@@ -730,20 +747,94 @@ async function stopRecording(){
 }
 const pick = () => { ensureCtx(); (S.mode === 'multi' ? $('#files') : $('#file')).click(); };
 
+/* ---------- tempo: detect, tap, click ---------- */
+function onsetEnv(b, from, len, fps){ // onset strength at fps frames per second
+  const sr = b.sampleRate, hop = Math.round(sr/fps), ch = [...Array(b.numberOfChannels)].map((_,c) => b.getChannelData(c));
+  const s0 = Math.floor(from*sr), n = Math.floor(Math.min(len*sr, b.length - s0)/hop); if (n < 3*fps) return null;
+  const e = new Float32Array(n);
+  for (let k=0;k<n;k++){ let a=0; const st=s0+k*hop; for (let i=st;i<st+hop;i+=2){ let v=0; for (const d of ch) v+=d[i]; a+=v*v; } e[k]=Math.log(1e-9+a); }
+  const o = new Float32Array(n); for (let k=1;k<n;k++) o[k] = Math.max(0, e[k]-e[k-1]);
+  const w = Math.round(fps/5), m = new Float32Array(n); let acc = 0;
+  for (let k=0;k<n;k++){ acc += o[k]; if (k>=w) acc -= o[k-w]; m[k] = acc/Math.min(k+1,w); }
+  for (let k=0;k<n;k++) o[k] = Math.max(0, o[k]-m[k]);
+  return o;
+}
+const TP = {c:100, s:1.0, h:0};
+function detectTempo(b, startSec){
+  const FPS = 200, from = b.duration > 40 ? 10 : 0, o = onsetEnv(b, from, 60, FPS); if (!o) return null;
+  const ac = L => { let s=0; for (let k=L;k<o.length;k++) s += o[k]*o[k-L]; return s/(o.length-L); };
+  // 1) coarse: autocorrelation with harmonics, weighted towards everyday tempos (one octave either side of ~105 BPM)
+  let best = -1, bpm0 = 100;
+  for (let bpm=55; bpm<=200; bpm+=0.5){
+    const L = Math.round(60*FPS/bpm); if (4*L >= o.length/2) continue;
+    const prior = Math.exp(-0.5*Math.pow(Math.log2(bpm/TP.c)/TP.s, 2));
+    const v = (ac(L) + TP.h*ac(2*L)) * prior;
+    if (v > best){ best = v; bpm0 = bpm; }
+  }
+  // 2) fine: comb over the whole stretch, searching tempo and beat position together
+  const at = t => { const i = Math.floor(t), f = t - i; return i+1 < o.length ? o[i]*(1-f) + o[i+1]*f : 0; };
+  let bb = bpm0, bph = 0, bs = -1;
+  for (let bpm = bpm0-1.5; bpm <= bpm0+1.5; bpm += 0.05){
+    const per = 60*FPS/bpm;
+    for (let ph=0; ph<per; ph+=1){ let sum=0, n=0; for (let t=ph; t<o.length-1; t+=per){ sum += at(t); n++; } const v = sum/n; if (v > bs){ bs = v; bb = bpm; bph = ph; } }
+  }
+  let bpm = Math.abs(bb - Math.round(bb)) < 0.25 ? Math.round(bb) : Math.round(bb*10)/10;
+  const spb = 60/bpm, phase = (((from + bph/FPS + (startSec||0)) % spb) + spb) % spb;
+  return { bpm, phase };
+}
+function tempoSource(){
+  if (S.mode !== 'multi') return buf && buf.getChannelData ? { b: buf, st: 0 } : null;
+  const order = ['drums','beat','bass','keys'];
+  for (const r of order){ const t = S.tracks.find(x => x.role === r && tracks.find(y => y.id === x.id)); if (t) return { b: tracks.find(y => y.id === t.id).buf, st: tStart(t) }; }
+  const t0 = tracks[0]; return t0 ? { b: t0.buf, st: tStart(tset(t0.id)) } : null;
+}
+function runDetect(manual){
+  const src = tempoSource(); if (!src) return;
+  const r = detectTempo(src.b, src.st);
+  if (!r){ if (manual) alert('That track is too short to find a tempo.'); return; }
+  S.bpm = r.bpm; S.phase = r.phase; if (manual) S.bpmLocked = false; save(); tempoUI();
+}
+function setBpm(v){ S.bpm = clamp(Math.round(v*10)/10, 40, 240); S.bpmLocked = true; save(); tempoUI(); if (playing && S.click) startClick(); }
+function tempoUI(){ $('#bpm').value = S.bpm; $('#clickBtn').classList.toggle('on', !!S.click); }
+let taps = [];
+function tap(){
+  const now = performance.now(); if (taps.length && now - taps[taps.length-1] > 2000) taps = [];
+  taps.push(now); if (taps.length > 8) taps.shift();
+  if (taps.length >= 3){ const iv = (taps[taps.length-1] - taps[0])/(taps.length-1); setBpm(60000/iv);
+    if (playing){ const spb = 60/S.bpm; S.phase = ((pos() % spb) + spb) % spb; save(); startClick(); } }
+}
+function clickSound(when, accent){
+  const o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.value = accent ? 1600 : 1050;
+  g.gain.setValueAtTime(0, when); g.gain.linearRampToValueAtTime(accent ? 0.45 : 0.28, when + 0.002); g.gain.exponentialRampToValueAtTime(0.0001, when + 0.06);
+  o.connect(g); g.connect(ctx.destination); o.start(when); o.stop(when + 0.07);
+}
+let clickTimer = null, nextBeat = 0;
+function startClick(){
+  stopClick(); if (!S.click || !playing) return;
+  const spb = 60/S.bpm; nextBeat = Math.ceil((pos() - S.phase)/spb - 0.01);
+  clickTimer = setInterval(() => {
+    if (!playing){ stopClick(); return; }
+    const ahead = ctx.currentTime + 0.15;
+    for (;;){ const when = startAt + (S.phase + nextBeat*spb - offset); if (when > ahead) break;
+      if (when >= ctx.currentTime - 0.01) clickSound(when, ((nextBeat % 4) + 4) % 4 === 0); nextBeat++; }
+  }, 25);
+}
+function stopClick(){ clearInterval(clickTimer); clickTimer = null; }
+
 /* ---------- transport ---------- */
 const pos = () => playing ? clamp(offset + ctx.currentTime - startAt, 0, dur()) : offset;
-function play(){
+function play(when){
   if (!buf) return; ensureCtx(); ctx.resume();
   if (offset >= dur() - 0.05) offset = 0;
-  const list = [], at = ctx.currentTime + 0.03;
+  const list = [], at = when || ctx.currentTime + 0.03;
   if (S.mode === 'multi'){
     tracks.forEach(tr => { const L = liveT.get(tr.id), local = offset - tStart(tset(tr.id)); if (!L || local >= tr.buf.duration) return;
       const s = ctx.createBufferSource(); s.buffer = tr.buf; s.connect(L.n.in); s.connect(L.r.in);
       if (local >= 0) s.start(at, local); else s.start(at - local, 0); list.push(s); });
   } else { const s = ctx.createBufferSource(); s.buffer = buf; s.connect(live.in); s.connect(origGain); s.start(at, offset); list.push(s); }
-  srcs = list; startAt = at; playing = true; uiPlay();
+  srcs = list; startAt = at; playing = true; uiPlay(); startClick();
 }
-function killSrcs(){ srcs.forEach(s => { try { s.stop(); } catch(e){} }); srcs = []; }
+function killSrcs(){ stopClick(); srcs.forEach(s => { try { s.stop(); } catch(e){} }); srcs = []; }
 function stop(){ if (playing) offset = pos(); killSrcs(); playing = false; uiPlay(); }
 function pause(){ if (!playing) return; offset = pos(); killSrcs(); playing = false; uiPlay(); }
 function seek(t){ const was = playing; if (was) pause(); offset = clamp(t, 0, dur()); if (was) play(); }
@@ -1105,6 +1196,15 @@ function busy(t){ $('#busy').classList.toggle('hidden', !t); if (t) $('#busyT').
 ['#loadBtn','#loadBtn2'].forEach(s => $(s).onclick = pick);
 $('#addTracks').onclick = () => { ensureCtx(); $('#files').click(); };
 $('#recBtn').onclick = () => rec ? stopRecording() : startRecording();
+$('#bpm').onchange = e => { const v = parseFloat(e.target.value); if (isFinite(v)) setBpm(v); else tempoUI(); };
+$('#bpmDown').onclick = () => setBpm(S.bpm - 1);
+$('#bpmUp').onclick = () => setBpm(S.bpm + 1);
+$('#tapBtn').onclick = tap;
+$('#bpmHalf').onclick = () => setBpm(S.bpm/2);
+$('#bpmDbl').onclick = () => setBpm(S.bpm*2);
+$('#detBtn').onclick = () => { busy('Finding the tempo…'); setTimeout(() => { runDetect(true); busy(); }, 30); };
+$('#clickBtn').onclick = () => { ensureCtx(); S.click = !S.click; save(); tempoUI(); if (S.click) startClick(); else stopClick(); };
+tempoUI();
 $('#recFirst').onclick = async () => { $('#empty').classList.add('hidden'); $('#app').classList.remove('hidden'); $('#dock').classList.remove('hidden'); await startRecording(); };
 $('#file').onchange = e => { const f = e.target.files[0]; if (f) loadFile(f); e.target.value = ''; };
 $('#files').onchange = e => { const fs = [...e.target.files]; if (fs.length) addTracks(fs); e.target.value = ''; };
@@ -1153,7 +1253,7 @@ try { ensureCtx(); } catch(e){}
 sizeCanvases(); requestAnimationFrame(frame);
 showUI();
 if (S.mode === 'multi') restoreTracks(); else restoreTrack();
-window.__ps = { zipOne, get S(){return S;}, renderProcessed, measureLUFS, peakDb, encodeWav, autoMaster, addTracks, setMode, startRecording, stopRecording, get tracks(){ return tracks; }, loadBuffer: async (b, name) => { ensureCtx(); buf = toStereo(b); fileBase = name; $('#fname').textContent = name; showUI(); sizeCanvases(); computePeaks(); origL = await measureLUFS(buf); origP = peakDb(buf); readouts(); await measure(); }, get state(){ return {origL, origP, procL, procP, stale}; } };
+window.__ps = { zipOne, get S(){return S;}, renderProcessed, measureLUFS, peakDb, encodeWav, autoMaster, addTracks, setMode, startRecording, stopRecording, detectTempo, runDetect, TP, get tracks(){ return tracks; }, loadBuffer: async (b, name) => { ensureCtx(); buf = toStereo(b); fileBase = name; $('#fname').textContent = name; showUI(); sizeCanvases(); computePeaks(); origL = await measureLUFS(buf); origP = peakDb(buf); readouts(); await measure(); }, get state(){ return {origL, origP, procL, procP, stale}; } };
 </script>
 </body>
 </html>
