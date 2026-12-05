@@ -92,6 +92,11 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
 .fxb{display:flex;gap:4px;align-items:center;flex:none}
 .fxb .tb{padding:6px 8px;min-width:34px}
 .fxadd{margin-top:4px}
+.aig{margin-top:10px;border-top:1px solid var(--line);padding-top:8px}
+.aig h4{margin:0 0 4px;font-size:14px}
+.aii{display:flex;gap:10px;align-items:flex-start;padding:6px 0;font-size:14px;line-height:1.35}
+.aii input{width:20px;height:20px;flex:none;margin-top:1px;accent-color:var(--acc)}
+.aib{display:flex;gap:8px;margin-top:10px}
 .jog{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin-top:8px}
 .jog button{border:1px solid var(--line);background:#f6f5f2;border-radius:10px;padding:9px 0;font:inherit;font-size:14px;font-weight:600;color:var(--ink);cursor:pointer}
 .jog button:active{background:var(--acc-soft);border-color:var(--acc)}
@@ -138,6 +143,12 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
         <div class="stat" id="mStat" style="cursor:pointer"><small>Master <span id="mTag" class="tag">–</span></small><b id="mL">–</b><small id="mP">peak –</small></div>
       </div>
       <div class="meter"><div class="mbar"><i id="mtL"></i></div><div class="mbar"><i id="mtR"></i></div></div>
+    </div>
+
+    <div class="card" id="aiCard">
+      <div class="row"><h3 style="margin:0;font-size:15px">✨ Assistant</h3><button class="btn pri" id="aiBtn" style="padding:8px 12px">Listen &amp; suggest</button></div>
+      <p class="muted" id="aiSub" style="margin:6px 0 0">Listens on your phone and suggests EQ, effects and levels. Nothing is uploaded.</p>
+      <div id="aiOut"></div>
     </div>
 
     <div class="card hidden" id="tracksCard">
@@ -806,6 +817,156 @@ function teqWidget(cv, hint, t){
   ['pointerup','pointercancel'].forEach(ev => cv.addEventListener(ev, () => { drag = false; }));
   return { draw };
 }
+/* ---------- assistant: on-device listening + known engineering moves ---------- */
+const BANDS = {sub:[20,60], low:[60,150], mud:[150,450], box:[450,1000], mid:[1000,2500], pres:[2500,5000], sib:[5000,9000], air:[9000,16000]};
+// expected energy per octave (dB, relative) for each kind of track — a starting point, not a rule
+const TARGETS = {
+  lead:  {sub:-30, low:-12, mud:0,  box:-1,  mid:-2,  pres:-4,  sib:-9,  air:-14},
+  bv:    {sub:-30, low:-14, mud:-1, box:-1,  mid:-2,  pres:-4,  sib:-9,  air:-13},
+  choir: {sub:-30, low:-14, mud:-1, box:-1,  mid:-2,  pres:-4,  sib:-9,  air:-13},
+  drums: {sub:-3,  low:0,   mud:-4, box:-6,  mid:-6,  pres:-6,  sib:-8,  air:-10},
+  bass:  {sub:-2,  low:0,   mud:-4, box:-10, mid:-16, pres:-22, sib:-30, air:-35},
+  beat:  {sub:-4,  low:0,   mud:-2, box:-3,  mid:-4,  pres:-6,  sib:-9,  air:-12},
+  keys:  {sub:-20, low:-6,  mud:0,  box:0,   mid:-2,  pres:-5,  sib:-9,  air:-13},
+  mix:   {sub:-4,  low:0,   mud:-2, box:-3,  mid:-4,  pres:-5,  sib:-8,  air:-11},
+};
+function fft(re, im){
+  const n = re.length;
+  for (let i=1,j=0;i<n;i++){ let bit = n>>1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j){ let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+  for (let len=2; len<=n; len<<=1){ const ang = -2*Math.PI/len, wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i=0;i<n;i+=len){ let cr = 1, ci = 0; for (let k=0;k<len/2;k++){ const a = i+k, b = a+len/2, tr = re[b]*cr - im[b]*ci, ti = re[b]*ci + im[b]*cr;
+      re[b] = re[a]-tr; im[b] = im[a]-ti; re[a] += tr; im[a] += ti; const nr = cr*wr - ci*wi; ci = cr*wi + ci*wr; cr = nr; } } }
+}
+function analyse(b){
+  const sr = b.sampleRate, ch = [...Array(b.numberOfChannels)].map((_,c) => b.getChannelData(c)), nC = ch.length, len = b.length;
+  const mono = i => { let v = 0; for (const d of ch) v += d[i]; return v/nC; };
+  // short-term levels (300 ms) -> dynamics and where the music is
+  const win = Math.round(sr*0.3), lv = []; let peak = 0;
+  for (let s0=0; s0+win<=len; s0+=win){ let a = 0; for (let i=s0;i<s0+win;i+=2){ const v = mono(i); a += v*v; const av = v<0?-v:v; if (av > peak) peak = av; } lv.push(10*Math.log10(a/(win/2) + 1e-12)); }
+  if (!lv.length) return null;
+  const top = Math.max(...lv), act = lv.map((v,i) => [v,i]).filter(([v]) => v > top-30 && v > -60);
+  if (act.length < 3) return null;
+  const sorted = act.map(a => a[0]).sort((x,y) => x-y), pct = q => sorted[Math.min(sorted.length-1, Math.floor(q*(sorted.length-1)))];
+  // averaged spectrum from up to 120 frames spread through the active parts
+  const N = 4096, re = new Float64Array(N), im = new Float64Array(N), pw = new Float64Array(N/2), hann = new Float64Array(N);
+  for (let i=0;i<N;i++) hann[i] = 0.5 - 0.5*Math.cos(2*Math.PI*i/(N-1));
+  const bin = f => Math.round(f/sr*N), sibF = new Float64Array(N/2); let frames = 0, sibHits = 0, sibFrames = 0;
+  const step = Math.max(1, Math.floor(act.length/120));
+  for (let a=0; a<act.length; a+=step){
+    const s0 = act[a][1]*win; if (s0+N > len) continue;
+    for (let i=0;i<N;i++){ re[i] = mono(s0+i)*hann[i]; im[i] = 0; }
+    fft(re, im); let tot = 0, sib = 0;
+    for (let k=1;k<N/2;k++){ const p = re[k]*re[k] + im[k]*im[k]; pw[k] += p; tot += p; if (k >= bin(5000) && k < bin(9000)) sib += p; }
+    frames++; if (act[a][0] > pct(0.4)){ sibFrames++; if (sib/tot > 0.22){ sibHits++; for (let k=bin(5000);k<bin(9000);k++) sibF[k] += re[k]*re[k] + im[k]*im[k]; } }
+  }
+  if (!frames) return null;
+  const bands = {}; for (const [k,[lo,hi]] of Object.entries(BANDS)){ let e = 0; for (let i=Math.max(1,bin(lo)); i<Math.min(N/2,bin(hi)); i++) e += pw[i]; bands[k] = 10*Math.log10(e/frames/Math.log2(hi/lo) + 1e-20); }
+  let sf = 6500, sm = 0; for (let k=bin(5000);k<bin(9000);k++) if (sibF[k] > sm){ sm = sibF[k]; sf = k*sr/N; }
+  return { bands, spread: pct(0.95) - pct(0.1), p50: pct(0.5), p70: pct(0.7), peak: toDb(peak), sib: { frac: sibFrames ? sibHits/sibFrames : 0, f: Math.round(sf/100)*100 }, mono: nC === 1 };
+}
+function deviations(A, kind){
+  const T = TARGETS[kind]; if (!T || !A) return null;
+  const ks = Object.keys(T), raw = ks.map(k => A.bands[k] - T[k]), med = [...raw].sort((x,y) => x-y)[Math.floor(raw.length/2)], d = {};
+  ks.forEach((k,i) => d[k] = raw[i] - med); return d;
+}
+const FXORDER = ['filter','deess','comp','sat','dbl','chorus','width','delay','verb'];
+function upsertFx(t, type, p){
+  t.fx = t.fx || []; let f = t.fx.find(x => x.type === type && x.auto);
+  if (!f){ f = newFx(type); f.auto = true; const pos = FXORDER.indexOf(type); let at = t.fx.findIndex(x => FXORDER.indexOf(x.type) > pos); if (at < 0) at = t.fx.length; t.fx.splice(at, 0, f); }
+  Object.assign(f.p, p); f.on = true;
+}
+function eqSuggest(eq, d, role, notes, noLift){ // edits a 5-band EQ array (track EQ layout) from deviations
+  const vocal = ['lead','bv','choir','keys'].includes(role);
+  if (vocal && (d.sub > 4 || d.low > 5)){ eq[0].f = role === 'keys' ? 80 : role === 'lead' ? 100 : 130; notes.push('low rumble, cut below ' + eq[0].f + ' Hz'); }
+  else if (Math.abs(d.low) > 3){ const g = clamp(-d.low*0.6, -4, 4); eq[1] = {f: ['bass','drums'].includes(role) ? 80 : 120, g: Math.round(g*2)/2, q:1}; notes.push((d.low > 0 ? 'boomy lows ' : 'thin lows ') + FMT.db(eq[1].g)); }
+  const mm = d.mud >= d.box ? ['mud',300,'muddy around 300 Hz'] : ['box',700,'boxy around 700 Hz'];
+  if (d[mm[0]] > 2.5){ eq[2] = {f: mm[1], g: -Math.round(clamp(d[mm[0]]*0.6, 1.5, 4)*2)/2, q: 1.2}; notes.push(mm[2] + ' ' + FMT.db(eq[2].g)); }
+  if (d.pres < -2.5 && role !== 'bass' && !noLift){ eq[3] = {f: 3500, g: Math.round(clamp(-d.pres*0.6, 1.5, 4)*2)/2, q: 0.9}; notes.push('needs presence ' + FMT.db(eq[3].g) + ' at 3.5 kHz'); }
+  else if (d.pres > 3){ eq[3] = {f: 3500, g: -Math.round(clamp(d.pres*0.5, 1.5, 3.5)*2)/2, q: 1}; notes.push('harsh around 3.5 kHz ' + FMT.db(eq[3].g)); }
+  if (d.air < -3 && role !== 'bass'){ eq[4] = {f: 10000, g: Math.round(clamp(-d.air*0.5, 1.5, 3.5)*2)/2, q:1}; notes.push('dull top, add air ' + FMT.db(eq[4].g)); }
+  else if (d.air > 4){ eq[4] = {f: 10000, g: -Math.round(clamp(d.air*0.4, 1.5, 3)*2)/2, q:1}; notes.push('too bright, soften top ' + FMT.db(eq[4].g)); }
+}
+function suggestTrack(t, A, hasLead){
+  const out = [], role = t.role, d = deviations(A, role); if (!d) return out;
+  const eq = clone(t.eq || defTrackEq()), notes = []; eqSuggest(eq, d, role, notes, hasLead && ['beat','keys'].includes(role));
+  if (notes.length) out.push({ text: 'EQ: ' + notes.join('; '), apply(){ t.eq = eq; } });
+  if (['lead','bv','choir'].includes(role) && A.sib.frac > 0.03)
+    out.push({ text: 'De-esser at ' + fHz(A.sib.f) + ' Hz: sharp "s" sounds in ' + Math.round(A.sib.frac*100) + '% of the singing', apply(){ upsertFx(t, 'deess', {f: clamp(A.sib.f, 4000, 10000), amt: Math.round(clamp(30 + A.sib.frac*600, 30, 80))}); } });
+  if (['lead','bv','choir','keys','bass'].includes(role) && A.spread > 12)
+    out.push({ text: 'Compressor: the level swings ' + Math.round(A.spread) + ' dB, this evens it out', apply(){ upsertFx(t, 'comp', {thr: Math.round(clamp(A.p70, -40, -6)), ratio: A.spread > 18 ? 4 : 3, att: role === 'bass' ? 20 : 8, rel: 150, mk: 2}); } });
+  const bpm = S.bpm, has = ty => (t.fx || []).some(f => f.type === ty && !f.auto);
+  if (role === 'lead' && !has('verb')){ const kind = bpm < 80 ? 'hall' : bpm <= 112 ? 'plate' : 'room';
+    out.push({ text: kind[0].toUpperCase() + kind.slice(1) + ' reverb: suits a ' + bpm + ' BPM vocal', apply(){ t.verb = 0; upsertFx(t, 'verb', {kind, mix: kind === 'hall' ? 20 : 16}); } }); }
+  if (role === 'lead' && bpm <= 100 && !has('delay'))
+    out.push({ text: '¼-note echo, low in the mix: the modern gospel "lift" on held notes', apply(){ upsertFx(t, 'delay', {div: '1/4', mode: 'echo', fb: 25, mix: 10}); } });
+  if (role === 'bv' && A.mono && !has('dbl')) out.push({ text: 'Doubler: thickens a single backing vocal into a group', apply(){ upsertFx(t, 'dbl', {mix: 50}); } });
+  if (role === 'bv' && !has('verb')) out.push({ text: 'Hall reverb: sits the backing vocals behind the lead', apply(){ t.verb = 0; upsertFx(t, 'verb', {kind: 'hall', mix: 24}); } });
+  if (role === 'choir' && !has('verb')) out.push({ text: 'Church reverb: a natural space for the choir', apply(){ t.verb = 0; upsertFx(t, 'verb', {kind: 'church', mix: 22}); } });
+  if (role === 'keys' && !has('verb')) out.push({ text: 'Plate reverb, light: glues the keys to the band', apply(){ t.verb = 0; upsertFx(t, 'verb', {kind: 'plate', mix: 12}); } });
+  return out;
+}
+const LEVELS = {lead:0, bv:-5, choir:-3, drums:-1, bass:-3, keys:-6, beat:-1, raw:0};
+function suggestMix(rows){ // rows: [{t, A, d}]
+  const out = [], lead = rows.find(r => r.t.role === 'lead');
+  if (lead){ const ref = lead.A.p50 + lead.t.vol;
+    rows.forEach(r => { if (r === lead || LEVELS[r.t.role] === undefined) return;
+      const now = r.A.p50 + r.t.vol - ref, want = LEVELS[r.t.role], ch = Math.round(clamp(want - now, -8, 8)*2)/2;
+      if (Math.abs(ch) >= 2.5) out.push({ text: r.t.name + ': ' + (ch > 0 ? 'up ' : 'down ') + Math.abs(ch) + ' dB, to sit ' + (ch > 0 ? 'with' : 'under') + ' the lead vocal', apply(){ r.t.vol = clamp(r.t.vol + ch, -24, 6); } }); });
+    rows.forEach(r => { if (!['beat','keys'].includes(r.t.role) || !r.d || r.d.pres < -1) return;
+      out.push({ text: r.t.name + ': dip 3 kHz by 2.5 dB to make room for the vocal', apply(){ r.t.eq = r.t.eq || defTrackEq(); if (r.t.eq[3].g >= 0) r.t.eq[3] = {f: 3000, g: -2.5, q: 1}; } }); });
+  }
+  const bvs = rows.filter(r => r.t.role === 'bv');
+  if (bvs.length >= 2 && bvs.every(r => Math.abs(r.t.pan) < 0.05))
+    out.push({ text: 'Spread the ' + bvs.length + ' backing vocals left and right', apply(){ bvs.forEach((r,i) => { r.t.pan = (i % 2 ? 0.35 : -0.35) * (1 + Math.floor(i/2)*0.3); }); } });
+  return out;
+}
+function suggestMaster(A){
+  const d = deviations(A, 'mix'), out = []; if (!d) return out;
+  const eq = [{f:30},{f:110,g:0},{f:350,g:0,q:1},{f:3000,g:0,q:1},{f:10000,g:0}].map((b,i) => Object.assign({}, S.eq[i], b));
+  const notes = [];
+  if (Math.abs(d.low) > 3){ eq[1].g = Math.round(clamp(-d.low*0.6,-4,4)*2)/2; notes.push((d.low > 0 ? 'boomy lows ' : 'thin lows ') + FMT.db(eq[1].g)); }
+  if (d.mud > 2.5){ eq[2].g = -Math.round(clamp(d.mud*0.6,1.5,4)*2)/2; notes.push('muddy around 350 Hz ' + FMT.db(eq[2].g)); }
+  if (d.pres < -2.5){ eq[3].g = Math.round(clamp(-d.pres*0.6,1.5,4)*2)/2; notes.push('vocals/lead need presence ' + FMT.db(eq[3].g)); }
+  else if (d.pres > 3){ eq[3].g = -Math.round(clamp(d.pres*0.5,1.5,3)*2)/2; notes.push('harsh around 3 kHz ' + FMT.db(eq[3].g)); }
+  if (d.air < -3){ eq[4].g = Math.round(clamp(-d.air*0.5,1.5,3.5)*2)/2; notes.push('dull top, add air ' + FMT.db(eq[4].g)); }
+  else if (d.air > 4){ eq[4].g = -Math.round(clamp(d.air*0.4,1.5,3)*2)/2; notes.push('too bright ' + FMT.db(eq[4].g)); }
+  if (notes.length) out.push({ text: 'Master EQ: ' + notes.join('; '), apply(){ eq.forEach((b,i) => { S.eq[i].on = true; S.eq[i].f = b.f; if (b.g !== undefined) S.eq[i].g = b.g; if (b.q !== undefined) S.eq[i].q = b.q; }); S.genre = ''; } });
+  if (A.spread > 14) out.push({ text: 'Glue compressor a little firmer: the song swings ' + Math.round(A.spread) + ' dB', apply(){ S.glue = {on:true, thr: Math.round(clamp(A.p70, -30, -8)), ratio: 2.2}; } });
+  return out;
+}
+let aiUndo = null, aiItems = [];
+async function runAssistant(){
+  if (!buf){ $('#aiOut').innerHTML = '<p class="muted" style="margin:8px 0 0">Load a song or tracks first.</p>'; return; }
+  busy('Listening…'); await new Promise(r => setTimeout(r, 30));
+  const groups = [];
+  try {
+    if (S.mode === 'multi'){
+      const rows = tracks.map(tr => { const t = tset(tr.id); const A = analyse(tr.buf); return { t, A, d: deviations(A, t.role) }; }).filter(r => r.t && r.A);
+      const hasLead = rows.some(r => r.t.role === 'lead');
+      rows.forEach(r => { const it = suggestTrack(r.t, r.A, hasLead); if (it.length) groups.push({ title: r.t.name + ' · ' + (ROLES[r.t.role] || ROLES.raw).label, items: it }); });
+      const mx = suggestMix(rows); if (mx.length) groups.push({ title: 'Mix balance', items: mx });
+    } else {
+      const A = analyse(buf); const it = suggestMaster(A); if (it.length) groups.push({ title: 'Your mix', items: it });
+    }
+  } catch(e){ busy(); $('#aiOut').innerHTML = ''; alert('The assistant could not listen to this one: ' + e.message); return; }
+  busy(); aiItems = []; const box = $('#aiOut'); box.innerHTML = '';
+  if (!groups.length){ box.innerHTML = '<p class="muted" style="margin:8px 0 0">Sounds balanced already. Nothing to suggest.</p>'; return; }
+  groups.forEach(g => { const d = document.createElement('div'); d.className = 'aig'; const h = document.createElement('h4'); h.textContent = g.title; d.appendChild(h);
+    g.items.forEach(it => { const l = document.createElement('label'); l.className = 'aii'; const c = document.createElement('input'); c.type = 'checkbox'; c.checked = true;
+      const sp = document.createElement('span'); sp.textContent = it.text; l.appendChild(c); l.appendChild(sp); d.appendChild(l); aiItems.push({ it, c }); });
+    box.appendChild(d); });
+  const bb = document.createElement('div'); bb.className = 'aib';
+  bb.innerHTML = '<button class="btn pri" id="aiApply" style="flex:1">Apply selected</button><button class="btn" id="aiUndo" style="flex:1" disabled>Undo</button>';
+  box.appendChild(bb);
+  $('#aiApply').onclick = () => {
+    aiUndo = { tracks: clone(S.tracks), eq: clone(S.eq), glue: clone(S.glue), genre: S.genre };
+    aiItems.filter(x => x.c.checked).forEach(x => x.it.apply());
+    afterAi(); $('#aiApply').disabled = true; $('#aiUndo').disabled = false; $('#aiApply').textContent = 'Applied ✓';
+  };
+  $('#aiUndo').onclick = () => { if (!aiUndo) return; S.tracks = aiUndo.tracks; S.eq = aiUndo.eq; S.glue = aiUndo.glue; S.genre = aiUndo.genre; aiUndo = null;
+    afterAi(); $('#aiUndo').disabled = true; $('#aiApply').disabled = false; $('#aiApply').textContent = 'Apply selected'; };
+}
+function afterAi(){ save(); if (S.mode === 'multi'){ applyTracks(); renderTracks(); clearTimeout(peakTimer); peakTimer = setTimeout(computePeaks, 250); } syncAll(); changed(); }
 function renderTracks(){
   const box = $('#trackList'); box.innerHTML = '';
   S.tracks.forEach(t => {
@@ -1369,6 +1530,7 @@ function busy(t){ $('#busy').classList.toggle('hidden', !t); if (t) $('#busyT').
 ['#loadBtn','#loadBtn2'].forEach(s => $(s).onclick = pick);
 $('#addTracks').onclick = () => { ensureCtx(); $('#files').click(); };
 $('#recBtn').onclick = () => rec ? stopRecording() : startRecording();
+$('#aiBtn').onclick = runAssistant;
 $('#bpm').onchange = e => { const v = parseFloat(e.target.value); if (isFinite(v)) setBpm(v); else tempoUI(); };
 $('#bpmDown').onclick = () => setBpm(S.bpm - 1);
 $('#bpmUp').onclick = () => setBpm(S.bpm + 1);
@@ -1426,7 +1588,7 @@ try { ensureCtx(); } catch(e){}
 sizeCanvases(); requestAnimationFrame(frame);
 showUI();
 if (S.mode === 'multi') restoreTracks(); else restoreTrack();
-window.__ps = { zipOne, get S(){return S;}, renderProcessed, measureLUFS, peakDb, encodeWav, autoMaster, addTracks, setMode, FXDEF, newFx, renderTracks, applyTracks, get openEd(){ return openEd; }, set openEd(v){ openEd = v; }, startRecording, stopRecording, detectTempo, runDetect, TP, get tracks(){ return tracks; }, loadBuffer: async (b, name) => { ensureCtx(); buf = toStereo(b); fileBase = name; $('#fname').textContent = name; showUI(); sizeCanvases(); computePeaks(); origL = await measureLUFS(buf); origP = peakDb(buf); readouts(); await measure(); }, get state(){ return {origL, origP, procL, procP, stale}; } };
+window.__ps = { zipOne, get S(){return S;}, renderProcessed, measureLUFS, peakDb, encodeWav, autoMaster, addTracks, setMode, analyse, runAssistant, FXDEF, newFx, renderTracks, applyTracks, get openEd(){ return openEd; }, set openEd(v){ openEd = v; }, startRecording, stopRecording, detectTempo, runDetect, TP, get tracks(){ return tracks; }, loadBuffer: async (b, name) => { ensureCtx(); buf = toStereo(b); fileBase = name; $('#fname').textContent = name; showUI(); sizeCanvases(); computePeaks(); origL = await measureLUFS(buf); origP = peakDb(buf); readouts(); await measure(); }, get state(){ return {origL, origP, procL, procP, stale}; } };
 </script>
 </body>
 </html>
