@@ -52,7 +52,8 @@ input[type=range]{width:100%;accent-color:var(--acc);height:28px}
 .sw::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2);transition:left .15s}
 .sw[aria-pressed=true]{background:var(--acc)}
 .sw[aria-pressed=true]::after{left:21px}
-#eq{height:170px;border-radius:10px;background:#f4f3f0}
+#eq{height:200px;border-radius:10px;background:#f4f3f0;touch-action:none;cursor:grab}
+#eqHint{margin:6px 0 0;font-size:13px;color:var(--mute);min-height:18px;font-variant-numeric:tabular-nums}
 .gr{height:8px;border-radius:4px;background:#f0efec;overflow:hidden;margin-top:4px}
 .gr i{display:block;height:100%;width:0;background:var(--hot);margin-left:auto}
 .grrow{display:grid;grid-template-columns:78px 1fr 52px;gap:8px;align-items:center;font-size:12px;color:var(--mute);margin:6px 0}
@@ -140,6 +141,7 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
 
     <section class="panel card on" id="p-eq">
       <canvas id="eq"></canvas>
+      <p id="eqHint">Drag a dot: left/right = frequency, up/down = boost or cut</p>
       <div class="chips" id="eqPresets"></div>
       <div id="bands"></div>
     </section>
@@ -314,8 +316,10 @@ function setIR(n, ctx){
   n.vlp.disconnect(); n.conv.disconnect(); n.vlp.connect(c); c.connect(n.wet);
   n.conv = c; n.irDecay = S.verb.decay;
 }
+// smooth changes while audio runs; set directly when the context is paused (so the EQ graph is right before first play)
+function setP(ctx, live, p, v, t){ if (live && ctx.state === 'running') p.setTargetAtTime(v, t, 0.015); else { try { p.cancelScheduledValues(0); } catch(e){} p.value = v; } }
 function apply(n, ctx, live){
-  const t = ctx.currentTime, set = (p,v) => live ? p.setTargetAtTime(v, t, 0.015) : (p.value = v);
+  const t = ctx.currentTime, set = (p,v) => setP(ctx, live, p, v, t);
   set(n.in.gain, dB(S.input));
   S.eq.forEach((b,i) => {
     const f = n.eq[i]; if (f.type !== b.type) f.type = b.type;
@@ -376,19 +380,68 @@ function buildTrackVerb(ctx, dest){
 }
 function buildTrack(ctx, dest, verbIn){
   const g = () => ctx.createGain(), bq = t => { const f = ctx.createBiquadFilter(); f.type = t; return f; }, n = {};
-  n.in = g(); n.hp = bq('highpass'); n.mid = bq('peaking'); n.pres = bq('peaking'); n.air = bq('highshelf');
+  n.in = g(); n.hp = bq('highpass'); n.low = bq('lowshelf'); n.mid = bq('peaking'); n.pres = bq('peaking'); n.air = bq('highshelf');
   n.comp = ctx.createDynamicsCompressor(); n.mk = g();
   n.dry = g(); n.wet = g(); n.sh = ctx.createWaveShaper(); n.sh.oversample = '2x'; n.dc = bq('highpass'); n.dc.frequency.value = 15; n.sum = g();
   n.pan = ctx.createStereoPanner(); n.fader = g(); n.send = g();
-  n.in.connect(n.hp); n.hp.connect(n.mid); n.mid.connect(n.pres); n.pres.connect(n.air); n.air.connect(n.comp); n.comp.connect(n.mk);
+  n.in.connect(n.hp); n.hp.connect(n.low); n.low.connect(n.mid); n.mid.connect(n.pres); n.pres.connect(n.air); n.air.connect(n.comp); n.comp.connect(n.mk);
   n.mk.connect(n.dry); n.mk.connect(n.sh); n.sh.connect(n.dc); n.dc.connect(n.wet); n.dry.connect(n.sum); n.wet.connect(n.sum);
   n.sum.connect(n.pan); n.pan.connect(n.fader); n.fader.connect(dest); n.fader.connect(n.send); n.send.connect(verbIn);
   return n;
 }
 function buildRaw(ctx, dest){ const n = {in: ctx.createGain(), pan: ctx.createStereoPanner(), fader: ctx.createGain()}; n.in.connect(n.pan); n.pan.connect(n.fader); n.fader.connect(dest); return n; }
+// mix styles: overrides on top of a role (low: [freq, dB] low shelf)
+const STYLES = {
+  drums: [
+    {label:'Punchy',          low:[70,2],   mid:[400,-3],  pres:[5000,2],   air:[12000,1.5], comp:[-20,4,15,90,1],  an:'tape',    warm:30, verb:5},
+    {label:'Gospel live kit', low:[80,1.5], mid:[450,-2],  pres:[4000,1.5], air:[11000,2.5], comp:[-22,3,25,150,1], an:'console', warm:20, verb:18},
+    {label:'Tight & dry',     hp:40, low:[60,1], mid:[350,-4], pres:[6000,2.5], air:[12000,1], comp:[-16,6,5,60,2], an:'tape', warm:15, verb:0},
+    {label:'Big & roomy',     low:[60,3],   mid:[300,-2],  pres:[3500,1],   air:[10000,2],   comp:[-24,3,30,250,2], an:'tube',    warm:25, verb:30},
+    {label:'Trap / hard',     hp:25, low:[55,4], mid:[400,-3], pres:[5000,2], air:[13000,2.5], comp:[-18,5,10,80,2], an:'tape', warm:40, verb:3},
+    {label:'Vintage warm',    low:[100,2],  mid:[500,-1],  pres:[3000,-1],  air:[9000,-2.5], comp:[-20,3,30,200,1], an:'tube',    warm:50, verb:8},
+    {label:'Lo-fi',           hp:80, low:[150,2], mid:[800,1], pres:[3000,-2], air:[7000,-8], comp:[-24,6,10,100,3], an:'tape', warm:70, verb:10},
+  ],
+  lead: [
+    {label:'Modern gospel'},
+    {label:'Warm & intimate', air:[10000,0.5], pres:[3000,1.5], an:'tube', warm:40, verb:10},
+    {label:'Bright & airy',   pres:[4000,3.5], air:[12000,4.5], warm:15, verb:15},
+    {label:'Big worship',     air:[11000,3], comp:[-26,3,10,180,2], warm:25, verb:35},
+    {label:'Natural',         mid:[300,-1], pres:[3500,1], air:[10000,1], comp:[-20,2,15,150,1], warm:0, verb:8},
+  ],
+  bv: [
+    {label:'Smooth blend'},
+    {label:'Airy & soft', pres:[3000,-1], air:[12000,4], warm:10, verb:30},
+    {label:'Choir-like',  mid:[400,-2], verb:40, warm:20},
+  ],
+  choir: [
+    {label:'Balanced'},
+    {label:'Cathedral',     verb:40, air:[11000,2.5]},
+    {label:'Close & clear', mid:[350,-3], pres:[3000,2], verb:10},
+  ],
+  beat: [
+    {label:'Balanced'},
+    {label:'Room for vocals', pres:[3000,-3], mid:[350,-2]},
+    {label:'Warm & full',     low:[90,2], air:[11000,-1], an:'tube', warm:40},
+    {label:'Bright',          pres:[4000,1], air:[12000,3]},
+  ],
+  bass: [
+    {label:'Round'},
+    {label:'Punchy & present', low:[80,1], pres:[1000,3]},
+    {label:'Deep 808',         hp:25, low:[50,4], pres:[900,0], air:[6000,-4], warm:35},
+  ],
+  keys: [
+    {label:'Balanced'},
+    {label:'Warm Rhodes',  low:[150,1.5], air:[10000,-2], an:'tube', warm:40, verb:15},
+    {label:'Bright piano', pres:[3000,2], air:[12000,3], verb:12},
+    {label:'Pad wash',     hp:150, mid:[400,-3], air:[11000,2], verb:35},
+  ],
+};
+const styleOf = t => { const L = STYLES[t.role] || []; return L.find(x => x.label === t.style) || L[0] || {}; };
+const params = t => Object.assign({low:[100,0]}, ROLES[t.role] || ROLES.raw, styleOf(t));
 function applyTrack(n, ctx, t, live){
-  const P = ROLES[t.role] || ROLES.raw, set = (p,v) => live ? p.setTargetAtTime(v, ctx.currentTime, 0.015) : (p.value = v), b = t.bright*0.6;
+  const P = params(t), set = (p,v) => setP(ctx, live, p, v, ctx.currentTime), b = t.bright*0.6;
   n.hp.Q.value = -3.01; set(n.hp.frequency, P.hp);
+  set(n.low.frequency, P.low[0]); set(n.low.gain, P.low[1]);
   set(n.mid.frequency, P.mid[0]); set(n.mid.gain, P.mid[1]); n.mid.Q.value = 1;
   set(n.pres.frequency, P.pres[0]); set(n.pres.gain, P.pres[1]+b); n.pres.Q.value = 0.9;
   set(n.air.frequency, P.air[0]); set(n.air.gain, P.air[1]+b);
@@ -402,7 +455,7 @@ function applyTrack(n, ctx, t, live){
   set(n.pan.pan, t.pan); set(n.fader.gain, audible(t) ? dB(t.vol) : 0); set(n.send.gain, t.verb/100);
 }
 function applyRaw(n, ctx, t, live){
-  const set = (p,v) => live ? p.setTargetAtTime(v, ctx.currentTime, 0.015) : (p.value = v);
+  const set = (p,v) => setP(ctx, live, p, v, ctx.currentTime);
   set(n.pan.pan, t.pan); set(n.fader.gain, audible(t) ? dB(t.vol) : 0);
 }
 const dur = () => !buf ? 0 : buf.duration;
@@ -567,13 +620,18 @@ function renderTracks(){
   S.tracks.forEach(t => {
     if (!tracks.find(x => x.id === t.id)) return;
     const d = document.createElement('div'); d.className = 'band';
-    d.innerHTML = '<div class="row"><h3 class="tn" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></h3><div style="display:flex;gap:6px;flex:none"><button class="chip ms" data-k="mute" aria-label="Mute">M</button><button class="chip ms" data-k="solo" aria-label="Solo">S</button></div></div><select class="role" style="margin-top:8px"></select><div class="tc"></div><details><summary class="muted" style="padding:6px 0;cursor:pointer">More: brightness, warmth, reverb</summary><div class="tc2"></div><button class="btn rm" style="margin-top:4px">Remove track</button></details>';
+    d.innerHTML = '<div class="row"><h3 class="tn" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></h3><div style="display:flex;gap:6px;flex:none"><button class="chip ms" data-k="mute" aria-label="Mute">M</button><button class="chip ms" data-k="solo" aria-label="Solo">S</button></div></div><select class="role" style="margin-top:8px"></select><div class="chips sty"></div><div class="tc"></div><details><summary class="muted" style="padding:6px 0;cursor:pointer">More: brightness, warmth, reverb</summary><div class="tc2"></div><button class="btn rm" style="margin-top:4px">Remove track</button></details>';
     d.querySelector('.tn').textContent = t.name;
     const sel = d.querySelector('.role');
     Object.entries(ROLES).forEach(([k,v]) => { const o = document.createElement('option'); o.value = k; o.textContent = v.label; sel.appendChild(o); });
     sel.value = t.role;
     const rows = [];
-    sel.onchange = () => { t.role = sel.value; const P = ROLES[t.role]; t.warmth = P.warm; t.verb = P.verb; rows.forEach(r => r.sync()); trackChanged(); };
+    const pickStyle = st => { t.style = st ? st.label : ''; const P = params(t); t.warmth = P.warm; t.verb = P.verb; rows.forEach(r => r.sync()); drawStyles(); trackChanged(); };
+    const stBox = d.querySelector('.sty');
+    const drawStyles = () => { stBox.innerHTML = ''; (STYLES[t.role] || []).forEach(st => { const c = document.createElement('button'); c.className = 'chip'; c.textContent = st.label;
+      c.classList.toggle('on', styleOf(t).label === st.label); c.onclick = () => pickStyle(st); stBox.appendChild(c); }); };
+    drawStyles();
+    sel.onchange = () => { t.role = sel.value; pickStyle((STYLES[t.role] || [])[0]); };
     d.querySelectorAll('.ms').forEach(b => { const k = b.dataset.k; b.classList.toggle('on', !!t[k]); b.onclick = () => { t[k] = !t[k]; renderTracks(); trackChanged(); }; });
     const tc = d.querySelector('.tc'), tc2 = d.querySelector('.tc2'), o = {local:true, onchange:trackChanged};
     rows.push(ctl(tc, Object.assign({label:'Volume', min:-24, max:6, step:0.5, get:()=>t.vol, set:v=>t.vol=v, fmt:fdb, def:0}, o)));
@@ -923,8 +981,40 @@ function drawEQ(){
   live.eq.forEach(f => { f.getFrequencyResponse(freqs, mag, ph); for (let i=0;i<NF;i++) tot[i] += toDb(mag[i]); });
   g.beginPath(); for (let i=0;i<NF;i++){ const x=xOf(freqs[i]), y=yOf(clamp(tot[i],-15,15)); i ? g.lineTo(x,y) : g.moveTo(x,y); }
   g.strokeStyle = '#5b4bff'; g.lineWidth = 2.5*dpr; g.stroke();
-  S.eq.forEach((b,i) => { if (!b.on) return; const k = Math.round(Math.log(b.f/20)/Math.log(1000)*(NF-1)); const x = xOf(b.f), y = yOf(clamp(tot[clamp(k,0,NF-1)],-15,15)); g.beginPath(); g.arc(x,y,5*dpr,0,7); g.fillStyle='#fff'; g.fill(); g.lineWidth=2*dpr; g.stroke(); });
+  // handles sit at each band's own boost/cut (low cut sits on the 0 line)
+  S.eq.forEach((b,i) => {
+    const x = xOf(b.f), y = yOf(b.type==='highpass' ? 0 : clamp(b.g,-15,15)), sel = eqSel === i;
+    g.beginPath(); g.arc(x, y, (sel ? 11 : 8)*dpr, 0, 7);
+    g.fillStyle = !b.on ? '#e2e0db' : sel ? '#5b4bff' : '#fff'; g.fill();
+    g.lineWidth = 2*dpr; g.strokeStyle = b.on ? '#5b4bff' : '#b9b7b2'; g.stroke();
+    g.fillStyle = sel ? '#fff' : (b.on ? '#5b4bff' : '#9a989d'); g.font = 'bold '+(9*dpr)+'px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(String(i+1), x, y+0.5*dpr); g.textAlign = 'start'; g.textBaseline = 'alphabetic';
+  });
 }
+// ---- drag EQ handles: nearest band (by frequency) to where you touch ----
+let eqSel = -1, eqDrag = false;
+function eqHint(){
+  const h = $('#eqHint'); if (eqSel < 0){ h.textContent = 'Drag a dot: left/right = frequency, up/down = boost or cut'; return; }
+  const b = S.eq[eqSel]; h.textContent = (eqSel+1) + ' · ' + b.name + ' · ' + fHz(b.f) + ' Hz' + (b.type==='highpass' ? '' : ' · ' + fdb(b.g)) + (b.on ? '' : ' (off)');
+}
+function eqFromPointer(e, pick){
+  const c = $('#eq'), r = c.getBoundingClientRect(), fx = clamp((e.clientX - r.left)/r.width, 0, 1), fy = clamp((e.clientY - r.top)/r.height, 0, 1);
+  const f = 20*Math.pow(1000, fx), db = clamp((0.5 - fy)/(0.5*0.9)*15, -12, 12);
+  if (pick){
+    let best = -1, bd = 1e9, by = 1e9;
+    S.eq.forEach((b,i) => { const bx = Math.log(b.f/20)/Math.log(1000), byy = 0.5 - (b.type==='highpass' ? 0 : b.g)/15*0.45;
+      const d = Math.hypot((bx - fx)*r.width, (byy - fy)*r.height); if (d < bd){ bd = d; best = i; } });
+    eqSel = best;
+  }
+  const b = S.eq[eqSel]; if (!b) return;
+  b.on = true; b.f = Math.round(clamp(f, b.min, b.max));
+  if (b.type !== 'highpass') b.g = Math.round(db*2)/2;
+  syncAll(); changed(); eqHint();
+}
+const eqc = $('#eq');
+eqc.addEventListener('pointerdown', e => { e.preventDefault(); try { eqc.setPointerCapture(e.pointerId); } catch(_){} eqDrag = true; eqFromPointer(e, true); });
+eqc.addEventListener('pointermove', e => { if (eqDrag){ e.preventDefault(); eqFromPointer(e, false); } });
+['pointerup','pointercancel'].forEach(ev => eqc.addEventListener(ev, () => { eqDrag = false; }));
 let tbuf = null;
 function meters(){
   if (!live) return;
