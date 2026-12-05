@@ -78,8 +78,10 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
 .tempo{margin-top:10px;display:grid;gap:6px}
 .trow{display:flex;align-items:center;gap:6px}
 .trow .muted{flex:none}
-.trow .tb{padding:9px 8px;min-width:38px}
-.trow input{width:84px;text-align:center;font:inherit;font-size:16px;font-weight:700;padding:8px 4px;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink);font-variant-numeric:tabular-nums}
+.trow .tb{padding:9px 6px;min-width:34px}
+.trow input{width:66px;text-align:center;font:inherit;font-size:16px;font-weight:700;padding:8px 4px;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink);font-variant-numeric:tabular-nums}
+.trow2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.trow{min-width:0}
 .trow3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
 .tb{border:1px solid var(--line);background:#f6f5f2;border-radius:10px;padding:9px 12px;font:inherit;font-size:14px;font-weight:600;color:var(--ink);cursor:pointer;min-width:42px}
 .tb.on{background:var(--acc);border-color:var(--acc);color:#fff}
@@ -97,6 +99,9 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
 .aii{display:flex;gap:10px;align-items:flex-start;padding:6px 0;font-size:14px;line-height:1.35}
 .aii input{width:20px;height:20px;flex:none;margin-top:1px;accent-color:var(--acc)}
 .aib{display:flex;gap:8px;margin-top:10px}
+.ttm{margin:8px 0 4px;display:grid;gap:6px}
+.ttm input,#songT input{width:76px;text-align:center;font:inherit;font-size:16px;font-weight:700;padding:7px 4px;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink)}
+.tb:disabled{opacity:.4}
 .jog{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin-top:8px}
 .jog button{border:1px solid var(--line);background:#f6f5f2;border-radius:10px;padding:9px 0;font:inherit;font-size:14px;font-weight:600;color:var(--ink);cursor:pointer}
 .jog button:active{background:var(--acc-soft);border-color:var(--acc)}
@@ -136,6 +141,7 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
       </div>
       <div class="tempo">
         <div class="trow"><span class="muted">Tempo</span><button class="tb" id="bpmDown" aria-label="Slower">−</button><input id="bpm" type="number" inputmode="decimal" min="40" max="240" step="0.1"><button class="tb" id="bpmUp" aria-label="Faster">+</button><span class="muted">BPM</span><span style="flex:1"></span><button class="tb" id="bpmHalf" aria-label="Half tempo">½</button><button class="tb" id="bpmDbl" aria-label="Double tempo">×2</button></div>
+        <div class="hidden" id="songT" style="display:grid;gap:6px"><div class="trow"><span class="muted">Song recorded at</span><input id="songBpm" type="number" inputmode="decimal" min="40" max="240" step="0.1"><span class="muted" id="songTx"></span></div><div class="trow2"><button class="tb" id="stretchBtn">Stretch</button><button class="tb" id="origBtn">Original</button></div></div>
         <div class="trow3"><button class="tb" id="tapBtn">Tap</button><button class="tb" id="detBtn">Detect</button><button class="tb" id="clickBtn">♪ Click</button></div>
       </div>
       <div class="stats">
@@ -674,6 +680,40 @@ const IDB = { open(){ return new Promise((res,rej) => { const r = indexedDB.open
   async get(k='track'){ const db = await this.open(); return new Promise((res,rej) => { const q = db.transaction('t').objectStore('t').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); } };
 const savePos = () => { try { if (buf) localStorage.setItem('pocketstudio.pos', String(pos())); } catch(e){} };
 setInterval(savePos, 3000); document.addEventListener('visibilitychange', () => { if (document.hidden) savePos(); });
+/* ---------- time-stretch: change tempo without changing pitch (WSOLA) ---------- */
+async function stretchBuffer(b, ratio, onProg){ // ratio > 1 = faster (shorter)
+  if (Math.abs(ratio - 1) < 1e-4) return b;
+  const sr = b.sampleRate, N = 2048, Hs = N/2, D = 600, nC = b.numberOfChannels, L = b.length, R = 8, Lc = N/2;
+  const ch = [...Array(nC)].map((_,c) => b.getChannelData(c));
+  const m = new Float32Array(L); for (const d of ch) for (let i=0;i<L;i++) m[i] += d[i]/nC;
+  const md = new Float32Array(Math.ceil(L/R)); for (let i=0;i<md.length;i++){ let a = 0; for (let j=0;j<R;j++){ const k = i*R+j; if (k < L) a += m[k]; } md[i] = a/R; }
+  const outLen = Math.max(1, Math.floor(L/ratio)), out = ch.map(() => new Float32Array(outLen + N));
+  const win = new Float32Array(N); for (let i=0;i<N;i++) win[i] = 0.5 - 0.5*Math.cos(2*Math.PI*i/N);
+  const frames = Math.ceil(outLen/Hs); let prev = 0;
+  for (let k=0; k<frames; k++){
+    const sp = k*Hs, nom = Math.round(sp*ratio), tgt = prev + Hs; let st;
+    if (k === 0) st = 0;
+    else if (tgt + Lc >= L || nom + N >= L) st = Math.min(Math.max(0, nom), L - N - 1);
+    else {
+      const tg = Math.floor(tgt/R), lc = Lc/R, lo = Math.max(0, Math.floor((nom-D)/R)), hi = Math.min(md.length - lc - 1, Math.floor((nom+D)/R));
+      let best = -Infinity, bo = Math.floor(nom/R);
+      for (let s0=lo; s0<=hi; s0++){ let c = 0; for (let j=0;j<lc;j++) c += md[tg+j]*md[s0+j]; if (c > best){ best = c; bo = s0; } }
+      let b2 = -Infinity; st = Math.min(Math.max(0, nom), L - N - 1);
+      const flo = Math.max(0, bo*R - R), fhi = Math.min(L - N - 1, bo*R + R);
+      for (let s0=flo; s0<=fhi; s0++){ let c = 0; for (let j=0;j<Lc;j+=2) c += m[tgt+j]*m[s0+j]; if (c > b2){ b2 = c; st = s0; } }
+    }
+    if (st < 0 || st + N > L) break;
+    for (let c=0;c<nC;c++){ const d = ch[c], o = out[c];
+      if (k === 0) for (let i=0;i<N;i++) o[sp+i] += d[st+i]*(i < Hs ? 1 : win[i]);
+      else for (let i=0;i<N;i++) o[sp+i] += d[st+i]*win[i]; }
+    prev = st;
+    if (k % 150 === 0){ if (onProg) onProg(k/frames); await new Promise(r => setTimeout(r, 0)); }
+  }
+  const ob = ctx.createBuffer(nC, outLen, sr); for (let c=0;c<nC;c++) ob.getChannelData(c).set(out[c].subarray(0, outLen));
+  return ob;
+}
+const stretchProg = p => busy('Changing tempo… ' + Math.round(p*100) + '%');
+const bigChange = r => Math.abs(r - 1) > 0.2;
 async function restoreTrack(){
   try {
     const t = await IDB.get(); if (!t || !t.data) return;
@@ -690,6 +730,9 @@ async function loadFile(file, restoring){
   try {
     buf = toStereo(await decode(await file.arrayBuffer()));
   } catch(e){ busy(); alert('Could not read that file. Try WAV or MP3.'); return; }
+  if (!restoring){ const r = detectTempo(buf, 0); S.songBpm = r ? r.bpm : null; S.songTo = null; save(); }
+  else if (S.songTo && S.songBpm){ buf = await stretchBuffer(buf, S.songTo/S.songBpm, stretchProg); }
+  songTempoUI();
   fileBase = file.name.replace(/\.[^.]+$/,'');
   $('#fname').textContent = file.name; $('#xName').value = fileBase + '_master';
   showUI(); sizeCanvases(); computePeaks();
@@ -726,18 +769,32 @@ async function addTracks(files){
       const data = await f.arrayBuffer(), b = slim(await decode(data.slice(0)));
       const id = Date.now().toString(36) + Math.random().toString(36).slice(2,6), role = guessRole(f.name), P = ROLES[role];
       try { await IDB.put({name: f.name, type: f.type, data}, 'tk:'+id); } catch(e){}
-      S.tracks.push({id, name: f.name.replace(/\.[^.]+$/,''), role, vol:0, pan:0, mute:false, solo:false, bright:0, warmth:P.warm, verb:P.verb});
+      const tr0 = ['lead','bv','choir'].includes(role) ? null : detectTempo(b, 0);
+      S.tracks.push({id, name: f.name.replace(/\.[^.]+$/,''), role, vol:0, pan:0, mute:false, solo:false, bright:0, warmth:P.warm, verb:P.verb, srcBpm: tr0 ? tr0.bpm : null, toBpm: null});
       tracks.push({id, buf: b});
     } catch(e){ alert('Could not read ' + f.name + '. Try WAV or MP3.'); }
   }
   busy(); save(); tracksUpdated(); if (!S.bpmLocked) runDetect(false);
+}
+async function loadOriginal(rec){ if (rec.pcm){ const b = ctx.createBuffer(1, rec.pcm.length, rec.rate); b.getChannelData(0).set(rec.pcm); return b; } return slim(await decode(rec.data)); }
+async function stretchTrack(t, to){
+  const rec = await IDB.get('tk:'+t.id).catch(() => null); if (!rec){ alert('The original audio for this track is not available.'); return; }
+  stop(); busy('Changing tempo…');
+  let b = await loadOriginal(rec);
+  if (!t.srcBpm){ const r = detectTempo(b, 0); t.srcBpm = r ? r.bpm : null; }
+  if (to && !t.srcBpm){ busy(); alert('Could not find this track\'s tempo. Type it in first.'); return; }
+  if (to && bigChange(to/t.srcBpm)){ busy(); if (!confirm('That is a ' + Math.round(Math.abs(to/t.srcBpm - 1)*100) + '% change. Big changes can sound smeared. Go ahead?')) return; busy('Changing tempo…'); }
+  if (to) b = await stretchBuffer(b, to/t.srcBpm, stretchProg);
+  const tr = tracks.find(x => x.id === t.id); if (tr) tr.buf = b;
+  t.toBpm = to || null; busy(); save(); tracksUpdated();
 }
 async function restoreTracks(){
   ensureCtx(); const keep = [];
   for (const t of S.tracks){
     try { const rec = await IDB.get('tk:'+t.id); if (!rec || !(rec.data || rec.pcm)) continue;
       busy('Restoring ' + t.name + '…');
-      let b; if (rec.pcm){ b = ctx.createBuffer(1, rec.pcm.length, rec.rate); b.getChannelData(0).set(rec.pcm); } else b = slim(await decode(rec.data));
+      let b = await loadOriginal(rec);
+      if (t.toBpm && t.srcBpm) b = await stretchBuffer(b, t.toBpm/t.srcBpm, p => busy('Restoring ' + t.name + '… ' + Math.round(p*100) + '%'));
       tracks.push({id: t.id, buf: b}); keep.push(t); } catch(e){}
   }
   S.tracks = keep; busy(); save();
@@ -750,7 +807,7 @@ function removeTrack(id){
 }
 let peakTimer = null;
 function trackChanged(){ applyTracks(); save(); if (buf) scheduleMeasure(); clearTimeout(peakTimer); peakTimer = setTimeout(computePeaks, 250); }
-let openEd = null, edWidget = null;
+let openEd = null, edWidget = null; const moreOpen = new Set();
 function renderEditor(box, t){
   if (!t.eq) t.eq = defTrackEq(); if (!t.fx) t.fx = [];
   box.innerHTML = '<div class="ed"><canvas class="teq"></canvas><p class="muted teqh">Drag a dot to shape this track</p><div class="fxl"></div><select class="fxadd"><option value="">＋ Add effect…</option></select></div>';
@@ -972,7 +1029,7 @@ function renderTracks(){
   S.tracks.forEach(t => {
     if (!tracks.find(x => x.id === t.id)) return;
     const d = document.createElement('div'); d.className = 'band';
-    d.innerHTML = '<div class="row"><h3 class="tn" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></h3><div style="display:flex;gap:6px;flex:none"><button class="chip ms" data-k="mute" aria-label="Mute">M</button><button class="chip ms" data-k="solo" aria-label="Solo">S</button></div></div><select class="role" style="margin-top:8px"></select><div class="chips sty"></div><div class="tc"></div><details><summary class="muted" style="padding:6px 0;cursor:pointer">More: brightness, warmth, reverb, timing</summary><div class="tc2"></div><button class="btn rm" style="margin-top:4px">Remove track</button></details><button class="btn fxBtn" style="width:100%;margin-top:8px">🎛 EQ &amp; effects</button><div class="fxEd"></div>';
+    d.innerHTML = '<div class="row"><h3 class="tn" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></h3><div style="display:flex;gap:6px;flex:none"><button class="chip ms" data-k="mute" aria-label="Mute">M</button><button class="chip ms" data-k="solo" aria-label="Solo">S</button></div></div><select class="role" style="margin-top:8px"></select><div class="chips sty"></div><div class="tc"></div><details><summary class="muted" style="padding:6px 0;cursor:pointer">More: brightness, warmth, reverb, timing, tempo</summary><div class="tc2"></div><div class="ttm"><div class="trow"><span class="muted">Track tempo</span><input class="tsrc" type="number" inputmode="decimal" min="40" max="240" step="0.1" placeholder="?"><span class="muted ttx" style="flex:1"></span></div><div class="trow3"><button class="tb tdet">Detect</button><button class="tb tmatch">Match song</button><button class="tb treset">Original</button></div></div><button class="btn rm" style="margin-top:4px">Remove track</button></details><button class="btn fxBtn" style="width:100%;margin-top:8px">🎛 EQ &amp; effects</button><div class="fxEd"></div>';
     d.querySelector('.tn').textContent = t.name;
     const sel = d.querySelector('.role');
     Object.entries(ROLES).forEach(([k,v]) => { const o = document.createElement('option'); o.value = k; o.textContent = v.label; sel.appendChild(o); });
@@ -994,6 +1051,16 @@ function renderTracks(){
     rows.push(ctl(tc2, {label:'Timing', min:-250, max:250, step:1, get:()=>t.nudge||0, set:v=>t.nudge=Math.round(v), fmt:v=>(v>0?'+':'')+Math.round(v)+' ms', def:0, local:true,
       onchange:() => { stop(); trackChanged(); clearTimeout(peakTimer); peakTimer = setTimeout(() => { buf = { duration: Math.max(...tracks.map(x => tStart(tset(x.id)) + x.buf.duration)), multi: true }; computePeaks(); }, 250); }}));
     d.querySelector('.rm').onclick = () => removeTrack(t.id);
+    const det = d.querySelector('details'); det.open = moreOpen.has(t.id); det.ontoggle = () => { if (det.open) moreOpen.add(t.id); else moreOpen.delete(t.id); };
+    const tsrc = d.querySelector('.tsrc'), ttx = d.querySelector('.ttx');
+    tsrc.value = t.srcBpm || ''; tsrc.disabled = !!t.toBpm;
+    ttx.textContent = t.toBpm ? '→ ' + t.toBpm + ' BPM (' + (t.toBpm > t.srcBpm ? '+' : '') + Math.round((t.toBpm/t.srcBpm - 1)*100) + '%)' : (t.srcBpm && Math.abs(t.srcBpm - S.bpm) > 0.05 ? 'song is ' + S.bpm : t.srcBpm ? 'matches song' : '');
+    tsrc.onchange = () => { const v = parseFloat(tsrc.value); t.srcBpm = isFinite(v) && v >= 40 && v <= 240 ? Math.round(v*10)/10 : null; save(); renderTracks(); };
+    const dbtn = d.querySelector('.tdet'), mbtn = d.querySelector('.tmatch'), obtn = d.querySelector('.treset');
+    dbtn.disabled = !!t.toBpm; obtn.disabled = !t.toBpm; mbtn.disabled = !t.srcBpm || Math.abs(t.srcBpm - S.bpm) < 0.05 && !t.toBpm || t.toBpm === S.bpm;
+    dbtn.onclick = () => { const tr = tracks.find(x => x.id === t.id); const r = tr && detectTempo(tr.buf, 0); if (r){ t.srcBpm = r.bpm; save(); renderTracks(); } else alert('Could not find a steady beat in this track. Type its tempo in.'); };
+    mbtn.onclick = () => stretchTrack(t, S.bpm);
+    obtn.onclick = () => stretchTrack(t, null);
     const fb = d.querySelector('.fxBtn'), ed = d.querySelector('.fxEd'), nfx = (t.fx || []).length;
     fb.textContent = (openEd === t.id ? '▾ ' : '🎛 ') + 'EQ & effects' + (nfx ? ' · ' + nfx : '');
     fb.classList.toggle('pri', openEd === t.id);
@@ -1014,6 +1081,7 @@ function showUI(){
   $('#recFirst').classList.toggle('hidden', !multi);
   $('#oLabel').textContent = multi ? 'Raw mix' : 'Original';
   $('#abA').textContent = multi ? 'Raw' : 'Original';
+  songTempoUI();
 }
 async function setMode(m){
   if (m === S.mode) return;
@@ -1075,7 +1143,7 @@ async function stopRecording(){
   const id = Date.now().toString(36) + Math.random().toString(36).slice(2,6), n = S.tracks.filter(t => /^Take /.test(t.name)).length + 1;
   try { await IDB.put({name: 'Take ' + n, pcm, rate: ctx.sampleRate}, 'tk:'+id); } catch(e){}
   const role = 'lead', P = params({role});
-  S.tracks.push({id, name: 'Take ' + n, role, vol:0, pan:0, mute:false, solo:false, bright:0, warmth:P.warm, verb:P.verb, start: r.pos, nudge: 0});
+  S.tracks.push({id, name: 'Take ' + n, role, vol:0, pan:0, mute:false, solo:false, bright:0, warmth:P.warm, verb:P.verb, start: r.pos, nudge: 0, srcBpm: S.bpm, toBpm: null});
   tracks.push({id, buf: b}); offset = r.pos; save(); tracksUpdated();
 }
 const pick = () => { ensureCtx(); (S.mode === 'multi' ? $('#files') : $('#file')).click(); };
@@ -1127,8 +1195,8 @@ function runDetect(manual){
   if (!r){ if (manual) alert('That track is too short to find a tempo.'); return; }
   S.bpm = r.bpm; S.phase = r.phase; if (manual) S.bpmLocked = false; save(); tempoUI();
 }
-function setBpm(v){ S.bpm = clamp(Math.round(v*10)/10, 40, 240); S.bpmLocked = true; save(); tempoUI(); applyTracks(); if (playing && S.click) startClick(); }
-function tempoUI(){ $('#bpm').value = S.bpm; $('#clickBtn').classList.toggle('on', !!S.click); }
+function setBpm(v){ S.bpm = clamp(Math.round(v*10)/10, 40, 240); S.bpmLocked = true; save(); tempoUI(); applyTracks(); if (S.mode === 'multi') renderTracks(); if (playing && S.click) startClick(); }
+function tempoUI(){ $('#bpm').value = S.bpm; $('#clickBtn').classList.toggle('on', !!S.click); if (typeof songTempoUI === 'function') songTempoUI(); }
 let taps = [];
 function tap(){
   const now = performance.now(); if (taps.length && now - taps[taps.length-1] > 2000) taps = [];
@@ -1153,6 +1221,24 @@ function startClick(){
   }, 25);
 }
 function stopClick(){ clearInterval(clickTimer); clickTimer = null; }
+
+function songTempoUI(){
+  const show = S.mode !== 'multi' && !!buf; $('#songT').classList.toggle('hidden', !show); if (!show) return;
+  $('#songBpm').value = S.songBpm || '';
+  const to = S.songTo, diff = S.songBpm && Math.abs(S.bpm - S.songBpm) > 0.05;
+  $('#songTx').textContent = to ? '→ ' + to + ' (' + (to > S.songBpm ? '+' : '') + Math.round((to/S.songBpm - 1)*100) + '%)' : '';
+  $('#stretchBtn').textContent = S.songBpm ? 'Stretch to ' + S.bpm : 'Stretch';
+  $('#stretchBtn').disabled = !S.songBpm || !diff || to === S.bpm; $('#origBtn').disabled = !to;
+}
+async function stretchSong(to){
+  const rec = await IDB.get().catch(() => null); if (!rec || !rec.data){ alert('The original file is not available. Load the song again.'); return; }
+  if (to && bigChange(to/S.songBpm) && !confirm('That is a ' + Math.round(Math.abs(to/S.songBpm - 1)*100) + '% change. Big changes can sound smeared. Go ahead?')) return;
+  stop(); busy('Changing tempo…');
+  let b = toStereo(await decode(rec.data));
+  if (to) b = await stretchBuffer(b, to/S.songBpm, stretchProg);
+  buf = b; S.songTo = to || null; save(); offset = 0;
+  computePeaks(); busy('Measuring…'); origL = await measureLUFS(buf); origP = peakDb(buf); busy(); readouts(); measure(); songTempoUI();
+}
 
 /* ---------- transport ---------- */
 const pos = () => playing ? clamp(offset + ctx.currentTime - startAt, 0, dur()) : offset;
@@ -1535,6 +1621,9 @@ $('#bpm').onchange = e => { const v = parseFloat(e.target.value); if (isFinite(v
 $('#bpmDown').onclick = () => setBpm(S.bpm - 1);
 $('#bpmUp').onclick = () => setBpm(S.bpm + 1);
 $('#tapBtn').onclick = tap;
+$('#stretchBtn').onclick = () => stretchSong(S.bpm);
+$('#origBtn').onclick = () => stretchSong(null);
+$('#songBpm').onchange = e => { const v = parseFloat(e.target.value); if (isFinite(v) && v >= 40 && v <= 240){ S.songBpm = Math.round(v*10)/10; save(); } songTempoUI(); };
 $('#bpmHalf').onclick = () => setBpm(S.bpm/2);
 $('#bpmDbl').onclick = () => setBpm(S.bpm*2);
 $('#detBtn').onclick = () => { busy('Finding the tempo…'); setTimeout(() => { runDetect(true); busy(); }, 30); };
@@ -1588,7 +1677,7 @@ try { ensureCtx(); } catch(e){}
 sizeCanvases(); requestAnimationFrame(frame);
 showUI();
 if (S.mode === 'multi') restoreTracks(); else restoreTrack();
-window.__ps = { zipOne, get S(){return S;}, renderProcessed, measureLUFS, peakDb, encodeWav, autoMaster, addTracks, setMode, analyse, runAssistant, FXDEF, newFx, renderTracks, applyTracks, get openEd(){ return openEd; }, set openEd(v){ openEd = v; }, startRecording, stopRecording, detectTempo, runDetect, TP, get tracks(){ return tracks; }, loadBuffer: async (b, name) => { ensureCtx(); buf = toStereo(b); fileBase = name; $('#fname').textContent = name; showUI(); sizeCanvases(); computePeaks(); origL = await measureLUFS(buf); origP = peakDb(buf); readouts(); await measure(); }, get state(){ return {origL, origP, procL, procP, stale}; } };
+window.__ps = { zipOne, get S(){return S;}, renderProcessed, measureLUFS, peakDb, encodeWav, autoMaster, addTracks, setMode, stretchBuffer, stretchTrack, stretchSong, analyse, runAssistant, FXDEF, newFx, renderTracks, applyTracks, get openEd(){ return openEd; }, set openEd(v){ openEd = v; }, startRecording, stopRecording, detectTempo, runDetect, TP, get tracks(){ return tracks; }, loadBuffer: async (b, name) => { ensureCtx(); buf = toStereo(b); fileBase = name; $('#fname').textContent = name; showUI(); sizeCanvases(); computePeaks(); origL = await measureLUFS(buf); origP = peakDb(buf); readouts(); await measure(); }, get state(){ return {origL, origP, procL, procP, stale}; } };
 </script>
 </body>
 </html>
