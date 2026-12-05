@@ -81,12 +81,14 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
   <button class="btn" id="loadBtn">Load track</button>
 </header>
 <input type="file" id="file" accept="audio/*,.wav,.mp3,.m4a,.aac,.aif,.aiff,.flac,.ogg" class="hidden">
+<input type="file" id="files" multiple accept="audio/*,.wav,.mp3,.m4a,.aac,.aif,.aiff,.flac,.ogg" class="hidden">
+<div class="wrap"><div class="ab" id="modeSw" style="margin:2px 0 4px"><button data-m="single">One mix</button><button data-m="multi">Separate tracks</button></div></div>
 
 <main class="wrap">
   <div class="card" id="empty">
     <div class="icon">🎚️</div>
-    <h2 style="margin:0 0 6px;font-size:18px">Load a finished mix</h2>
-    <p class="muted" style="margin:0 0 16px">WAV or MP3. Everything stays on this device.</p>
+    <h2 style="margin:0 0 6px;font-size:18px" id="emptyTitle">Load a finished mix</h2>
+    <p class="muted" style="margin:0 0 16px" id="emptySub">WAV or MP3. Everything stays on this device.</p>
     <button class="btn pri big" id="loadBtn2">Choose file</button>
     <p class="muted" style="margin-top:14px">iPhone: switch off silent mode to hear audio.</p>
   </div>
@@ -96,10 +98,16 @@ select,input[type=text]{font:inherit;padding:9px 10px;border:1px solid var(--lin
       <div class="row" style="margin-bottom:8px"><strong id="fname" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></strong><span class="muted" id="time">0:00 / 0:00</span></div>
       <canvas id="wave"></canvas>
       <div class="stats">
-        <div class="stat"><small>Original</small><b id="oL">–</b><small id="oP">peak –</small></div>
+        <div class="stat"><small id="oLabel">Original</small><b id="oL">–</b><small id="oP">peak –</small></div>
         <div class="stat" id="mStat" style="cursor:pointer"><small>Master <span id="mTag" class="tag">–</span></small><b id="mL">–</b><small id="mP">peak –</small></div>
       </div>
       <div class="meter"><div class="mbar"><i id="mtL"></i></div><div class="mbar"><i id="mtR"></i></div></div>
+    </div>
+
+    <div class="card hidden" id="tracksCard">
+      <div class="row"><h3 style="margin:0;font-size:15px">Tracks</h3><button class="btn" id="addTracks" style="padding:8px 12px">+ Add</button></div>
+      <div id="trackList"></div>
+      <p class="muted" style="margin:10px 0 0">M = mute · S = solo. Each track gets its own sound; the tabs below master the whole mix.</p>
     </div>
 
     <div class="card">
@@ -207,6 +215,8 @@ const DEFAULTS = {
   comp:  {on:true,  thr:-18, ratio:2.5, att:15, rel:180, makeup:0},
   analog:{on:false, type:'tape', drive:30, mix:40, warmth:30},
   genre: '',
+  mode: 'single',
+  tracks: [],
   width: 100,
   verb:  {on:false, mix:12, decay:1.6},
   glue:  {on:true,  thr:-14, ratio:1.8},
@@ -323,16 +333,89 @@ function apply(n, ctx, live){
   set(n.out.gain, dB(S.out));
 }
 
+/* ---------- separate tracks: roles and per-track chains ---------- */
+// mid/pres/air: [freq, dB]; comp: [thr, ratio, att ms, rel ms, extra dB]
+const ROLES = {
+  lead:  {label:'Lead vocal',          hp:100, mid:[300,-2.5], pres:[3500,3],    air:[10000,2.5], comp:[-24,4,5,120,2],   an:'tube', warm:25, verb:15},
+  bv:    {label:'Backing vocals',      hp:150, mid:[350,-3],   pres:[3000,1],    air:[11000,3],   comp:[-26,5,5,150,1],   an:'tape', warm:15, verb:25},
+  choir: {label:'Choir',               hp:120, mid:[400,-2],   pres:[2500,1],    air:[10000,2],   comp:[-24,2.5,20,200,1],an:'tape', warm:10, verb:25},
+  beat:  {label:'Beat / instrumental', hp:25,  mid:[350,-1.5], pres:[3000,-1.5], air:[12000,1],   comp:[-18,2,25,180,0],  an:'tape', warm:20, verb:0},
+  drums: {label:'Drums',               hp:30,  mid:[400,-2],   pres:[5000,1.5],  air:[12000,1.5], comp:[-18,4,20,100,1],  an:'tape', warm:30, verb:5},
+  bass:  {label:'Bass',                hp:30,  mid:[250,-2],   pres:[900,1.5],   air:[8000,-2],   comp:[-20,4,15,150,1],  an:'tube', warm:20, verb:0},
+  keys:  {label:'Keys / guitar',       hp:80,  mid:[300,-2],   pres:[2500,1],    air:[11000,1.5], comp:[-20,2.5,20,180,0],an:'tape', warm:15, verb:12},
+  raw:   {label:'Raw (no processing)', hp:20,  mid:[300,0],    pres:[3000,0],    air:[10000,0],   comp:null,              an:'tape', warm:0,  verb:0},
+};
+function guessRole(name){
+  const n = name.toLowerCase();
+  if (/(^|[^a-z])b\.?v|backing|harmon|bgv|adlib/.test(n)) return 'bv';
+  if (/choir/.test(n)) return 'choir';
+  if (/vox|vocal|lead|voice|sing/.test(n)) return 'lead';
+  if (/drum|kick|snare|hat|perc/.test(n)) return 'drums';
+  if (/bass|808/.test(n)) return 'bass';
+  if (/key|piano|organ|gtr|guitar|synth|pad|rhodes/.test(n)) return 'keys';
+  return 'beat';
+}
+let tracks = []; // decoded audio: {id, buf}
+const tset = id => S.tracks.find(t => t.id === id);
+const audible = t => !t.mute && (!S.tracks.some(x => x.solo) || t.solo);
+function buildTrackVerb(ctx, dest){
+  const s = ctx.createGain(), hp = ctx.createBiquadFilter(), lp = ctx.createBiquadFilter(), c = ctx.createConvolver();
+  hp.type = 'highpass'; hp.frequency.value = 250; lp.type = 'lowpass'; lp.frequency.value = 8000; c.buffer = makeIR(ctx, 1.8);
+  s.connect(hp); hp.connect(lp); lp.connect(c); c.connect(dest); return s;
+}
+function buildTrack(ctx, dest, verbIn){
+  const g = () => ctx.createGain(), bq = t => { const f = ctx.createBiquadFilter(); f.type = t; return f; }, n = {};
+  n.in = g(); n.hp = bq('highpass'); n.mid = bq('peaking'); n.pres = bq('peaking'); n.air = bq('highshelf');
+  n.comp = ctx.createDynamicsCompressor(); n.mk = g();
+  n.dry = g(); n.wet = g(); n.sh = ctx.createWaveShaper(); n.sh.oversample = '2x'; n.dc = bq('highpass'); n.dc.frequency.value = 15; n.sum = g();
+  n.pan = ctx.createStereoPanner(); n.fader = g(); n.send = g();
+  n.in.connect(n.hp); n.hp.connect(n.mid); n.mid.connect(n.pres); n.pres.connect(n.air); n.air.connect(n.comp); n.comp.connect(n.mk);
+  n.mk.connect(n.dry); n.mk.connect(n.sh); n.sh.connect(n.dc); n.dc.connect(n.wet); n.dry.connect(n.sum); n.wet.connect(n.sum);
+  n.sum.connect(n.pan); n.pan.connect(n.fader); n.fader.connect(dest); n.fader.connect(n.send); n.send.connect(verbIn);
+  return n;
+}
+function buildRaw(ctx, dest){ const n = {in: ctx.createGain(), pan: ctx.createStereoPanner(), fader: ctx.createGain()}; n.in.connect(n.pan); n.pan.connect(n.fader); n.fader.connect(dest); return n; }
+function applyTrack(n, ctx, t, live){
+  const P = ROLES[t.role] || ROLES.raw, set = (p,v) => live ? p.setTargetAtTime(v, ctx.currentTime, 0.015) : (p.value = v), b = t.bright*0.6;
+  n.hp.Q.value = -3.01; set(n.hp.frequency, P.hp);
+  set(n.mid.frequency, P.mid[0]); set(n.mid.gain, P.mid[1]); n.mid.Q.value = 1;
+  set(n.pres.frequency, P.pres[0]); set(n.pres.gain, P.pres[1]+b); n.pres.Q.value = 0.9;
+  set(n.air.frequency, P.air[0]); set(n.air.gain, P.air[1]+b);
+  const c = P.comp;
+  set(n.comp.threshold, c ? c[0] : 0); set(n.comp.ratio, c ? c[1] : 1); n.comp.knee.value = c ? 6 : 0;
+  n.comp.attack.value = c ? c[2]/1000 : 0.003; n.comp.release.value = c ? c[3]/1000 : 0.25;
+  // the built-in compressor adds its own make-up gain; take it back out so track levels stay put
+  set(n.mk.gain, dB(c ? c[4] - 0.6*(-c[0])*(1-1/c[1]) : 0));
+  const w = Math.min(0.6, t.warmth/100);
+  n.sh.curve = t.warmth > 0 ? satCurve(P.an, Math.round(t.warmth)) : null; set(n.dry.gain, 1-w); set(n.wet.gain, w);
+  set(n.pan.pan, t.pan); set(n.fader.gain, audible(t) ? dB(t.vol) : 0); set(n.send.gain, t.verb/100);
+}
+function applyRaw(n, ctx, t, live){
+  const set = (p,v) => live ? p.setTargetAtTime(v, ctx.currentTime, 0.015) : (p.value = v);
+  set(n.pan.pan, t.pan); set(n.fader.gain, audible(t) ? dB(t.vol) : 0);
+}
+const dur = () => !buf ? 0 : buf.duration;
+// connects the current audio (one mix, or every track) into dest; raw = no track processing
+function feed(oc, dest, raw){
+  if (S.mode === 'multi'){
+    const vb = raw ? null : buildTrackVerb(oc, dest);
+    tracks.forEach(tr => { const t = tset(tr.id); if (!t) return;
+      const s = oc.createBufferSource(); s.buffer = tr.buf;
+      if (raw){ const r = buildRaw(oc, dest); applyRaw(r, oc, t, false); s.connect(r.in); }
+      else { const n = buildTrack(oc, dest, vb); applyTrack(n, oc, t, false); s.connect(n.in); }
+      s.start(0); });
+  } else { const s = oc.createBufferSource(); s.buffer = buf; s.connect(dest); s.start(0); }
+}
+const tailSec = () => (S.verb.on ? S.verb.decay : 0) + (S.mode === 'multi' ? 2 : 0);
+
 /* ---------- offline render + measurement ---------- */
-async function renderProcessed(buffer, rate){
-  rate = rate || buffer.sampleRate;
-  const tail = S.verb.on ? Math.ceil(S.verb.decay*rate) : 0;
-  const oc = new OfflineAudioContext(2, Math.ceil(buffer.duration*rate)+tail, rate);
-  const n = buildChain(oc); apply(n, oc, false);
-  const s = oc.createBufferSource(); s.buffer = buffer; s.connect(n.in); n.out.connect(oc.destination); s.start(0);
+async function renderProcessed(rate){
+  rate = rate || 44100;
+  const oc = new OfflineAudioContext(2, Math.ceil((dur()+tailSec())*rate), rate);
+  const n = buildChain(oc); apply(n, oc, false); n.out.connect(oc.destination); feed(oc, n.in, false);
   return oc.startRendering();
 }
-const MR = 24000; // measurement rate: keeps memory low on phones
+const MR = 32000; // measurement rate: high enough for the EQ and limiter to behave as in the export, low enough for phone memory
 function lufsOf(chans, rate){
   const hop = Math.round(0.1*rate), nSeg = Math.floor(chans[0].length/hop), seg = new Float64Array(nSeg);
   for (const d of chans) for (let k=0;k<nSeg;k++){ let acc=0; const st=k*hop, en=st+hop; for (let i=st;i<en;i++) acc+=d[i]*d[i]; seg[k]+=acc; }
@@ -347,19 +430,19 @@ function kWeight(oc, input){
   const hp = oc.createBiquadFilter(); hp.type='highpass'; hp.frequency.value=38.13; hp.Q.value=-6.02;
   input.connect(sh); sh.connect(hp); return hp;
 }
-// one pass: renders the processed track and its K-weighted copy at 24 kHz -> {lufs, peak}
-async function measureProcessed(buffer){
-  const tail = S.verb.on ? Math.ceil(S.verb.decay*MR) : 0;
-  const oc = new OfflineAudioContext(4, Math.ceil(buffer.duration*MR)+tail, MR);
-  const n = buildChain(oc); apply(n, oc, false);
-  const s = oc.createBufferSource(); s.buffer = buffer; s.connect(n.in); s.start(0);
+// one pass at 24 kHz: renders the signal and its K-weighted copy -> {lufs, peak}
+async function measureGraph(connect, tail){
+  const oc = new OfflineAudioContext(4, Math.ceil((dur()+tail)*MR), MR);
+  const out = connect(oc);
   const m = oc.createChannelMerger(4), a = oc.createChannelSplitter(2), b = oc.createChannelSplitter(2);
-  n.out.connect(a); kWeight(oc, n.out).connect(b);
+  out.connect(a); kWeight(oc, out).connect(b);
   a.connect(m,0,0); a.connect(m,1,1); b.connect(m,0,2); b.connect(m,1,3); m.connect(oc.destination);
   const r = await oc.startRendering();
   let pk = 0; for (const c of [0,1]){ const d = r.getChannelData(c); for (let i=0;i<d.length;i++){ const v=d[i]<0?-d[i]:d[i]; if (v>pk) pk=v; } }
   return { lufs: lufsOf([r.getChannelData(2), r.getChannelData(3)], MR), peak: toDb(pk) };
 }
+const measureProcessed = () => measureGraph(oc => { const n = buildChain(oc); apply(n, oc, false); feed(oc, n.in, false); return n.out; }, tailSec());
+const measureOriginal = () => measureGraph(oc => { const g = oc.createGain(); g.channelCount = 2; g.channelCountMode = 'explicit'; feed(oc, g, true); return g; }, 0);
 async function measureLUFS(buffer){
   const oc = new OfflineAudioContext(buffer.numberOfChannels, Math.ceil(buffer.duration*MR), MR);
   const s = oc.createBufferSource(); s.buffer = buffer; kWeight(oc, s).connect(oc.destination); s.start(0);
@@ -369,7 +452,7 @@ async function measureLUFS(buffer){
 function peakDb(buffer){ let m=0; for (let c=0;c<buffer.numberOfChannels;c++){ const d=buffer.getChannelData(c); for (let i=0;i<d.length;i++){ const a=d[i]<0?-d[i]:d[i]; if (a>m) m=a; } } return toDb(m); }
 
 /* ---------- state ---------- */
-let ctx, live, an, origGain, procGain, buf = null, src = null, playing = false, startAt = 0, offset = 0;
+let ctx, live, an, origGain, procGain, liveVerb, liveT = new Map(), buf = null, srcs = [], playing = false, startAt = 0, offset = 0;
 let origL = NaN, origP = NaN, procL = NaN, procP = NaN, stale = true, ab = 'B', match = false, fileBase = 'master';
 function ensureCtx(){
   if (ctx) return;
@@ -379,6 +462,7 @@ function ensureCtx(){
   an = ctx.createAnalyser(); an.fftSize = 4096; an.smoothingTimeConstant = 0.8;
   origGain = ctx.createGain(); procGain = ctx.createGain();
   live.out.connect(procGain); procGain.connect(an); origGain.connect(an); an.connect(ctx.destination);
+  liveVerb = buildTrackVerb(ctx, live.in);
   updateAB();
 }
 function decode(ab){ return new Promise((res,rej) => { const p = ctx.decodeAudioData(ab, res, rej); if (p && p.then) p.then(res, rej); }); }
@@ -389,8 +473,9 @@ function toStereo(b){
   return o;
 }
 const IDB = { open(){ return new Promise((res,rej) => { const r = indexedDB.open('pocketstudio', 1); r.onupgradeneeded = () => r.result.createObjectStore('t'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
-  async put(v){ const db = await this.open(); return new Promise((res,rej) => { const tx = db.transaction('t','readwrite'); tx.objectStore('t').put(v,'track'); tx.oncomplete = res; tx.onerror = () => rej(tx.error); }); },
-  async get(){ const db = await this.open(); return new Promise((res,rej) => { const q = db.transaction('t').objectStore('t').get('track'); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); } };
+  async put(v, k='track'){ const db = await this.open(); return new Promise((res,rej) => { const tx = db.transaction('t','readwrite'); tx.objectStore('t').put(v,k); tx.oncomplete = res; tx.onerror = () => rej(tx.error); }); },
+  async del(k){ const db = await this.open(); return new Promise((res,rej) => { const tx = db.transaction('t','readwrite'); tx.objectStore('t').delete(k); tx.oncomplete = res; tx.onerror = () => rej(tx.error); }); },
+  async get(k='track'){ const db = await this.open(); return new Promise((res,rej) => { const q = db.transaction('t').objectStore('t').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); } };
 const savePos = () => { try { if (buf) localStorage.setItem('pocketstudio.pos', String(pos())); } catch(e){} };
 setInterval(savePos, 3000); document.addEventListener('visibilitychange', () => { if (document.hidden) savePos(); });
 async function restoreTrack(){
@@ -398,7 +483,7 @@ async function restoreTrack(){
     const t = await IDB.get(); if (!t || !t.data) return;
     const f = new File([t.data], t.name, {type: t.type || ''});
     await loadFile(f, true);
-    const p = parseFloat(localStorage.getItem('pocketstudio.pos')||'0'); if (buf && p > 0 && p < buf.duration) offset = p;
+    const p = parseFloat(localStorage.getItem('pocketstudio.pos')||'0'); if (buf && p > 0 && p < dur()) offset = p;
     $('#fname').textContent = t.name + ' (restored)';
   } catch(e){}
 }
@@ -411,26 +496,121 @@ async function loadFile(file, restoring){
   } catch(e){ busy(); alert('Could not read that file. Try WAV or MP3.'); return; }
   fileBase = file.name.replace(/\.[^.]+$/,'');
   $('#fname').textContent = file.name; $('#xName').value = fileBase + '_master';
-  $('#empty').classList.add('hidden'); $('#app').classList.remove('hidden'); $('#dock').classList.remove('hidden');
-  sizeCanvases(); computePeaks();
+  showUI(); sizeCanvases(); computePeaks();
   busy('Measuring…');
   origL = await measureLUFS(buf); origP = peakDb(buf);
   busy(); readouts(); measure();
 }
 
+function slim(b){ // keep mono files mono to save memory; take first two channels of surround files
+  if (b.numberOfChannels === 1) return b;
+  const L = b.getChannelData(0), R = b.getChannelData(1); let same = true;
+  for (let i=0;i<L.length;i+=97){ if (Math.abs(L[i]-R[i]) > 1e-4){ same = false; break; } }
+  if (same){ const m = ctx.createBuffer(1, b.length, b.sampleRate); m.getChannelData(0).set(L); return m; }
+  if (b.numberOfChannels > 2){ const o = ctx.createBuffer(2, b.length, b.sampleRate); o.getChannelData(0).set(L); o.getChannelData(1).set(R); return o; }
+  return b;
+}
+function attachLive(tr){ if (liveT.has(tr.id)) return; liveT.set(tr.id, { n: buildTrack(ctx, live.in, liveVerb), r: buildRaw(ctx, origGain) }); }
+function detachLive(id){ const L = liveT.get(id); if (!L) return; try { L.n.fader.disconnect(); L.n.send.disconnect(); L.r.fader.disconnect(); } catch(e){} liveT.delete(id); }
+function applyTracks(){ if (!ctx) return; tracks.forEach(tr => { const L = liveT.get(tr.id), t = tset(tr.id); if (L && t){ applyTrack(L.n, ctx, t, true); applyRaw(L.r, ctx, t, true); } }); }
+function tracksUpdated(){
+  buf = tracks.length ? { duration: Math.max(...tracks.map(t => t.buf.duration)), multi: true } : null;
+  tracks.forEach(attachLive); applyTracks(); renderTracks();
+  $('#fname').textContent = tracks.length + (tracks.length === 1 ? ' track' : ' tracks');
+  fileBase = 'mix'; if (!$('#xName').value) $('#xName').value = 'mix_master';
+  showUI(); sizeCanvases(); computePeaks();
+  if (buf){ stale = true; readouts(); measure(); }
+}
+async function addTracks(files){
+  ensureCtx(); stop();
+  for (const f of files){
+    busy('Loading ' + f.name + '…');
+    try {
+      const data = await f.arrayBuffer(), b = slim(await decode(data.slice(0)));
+      const id = Date.now().toString(36) + Math.random().toString(36).slice(2,6), role = guessRole(f.name), P = ROLES[role];
+      try { await IDB.put({name: f.name, type: f.type, data}, 'tk:'+id); } catch(e){}
+      S.tracks.push({id, name: f.name.replace(/\.[^.]+$/,''), role, vol:0, pan:0, mute:false, solo:false, bright:0, warmth:P.warm, verb:P.verb});
+      tracks.push({id, buf: b});
+    } catch(e){ alert('Could not read ' + f.name + '. Try WAV or MP3.'); }
+  }
+  busy(); save(); tracksUpdated();
+}
+async function restoreTracks(){
+  const keep = [];
+  for (const t of S.tracks){
+    try { const rec = await IDB.get('tk:'+t.id); if (!rec || !rec.data) continue;
+      busy('Restoring ' + t.name + '…'); tracks.push({id: t.id, buf: slim(await decode(rec.data))}); keep.push(t); } catch(e){}
+  }
+  S.tracks = keep; busy(); save();
+  if (tracks.length){ tracksUpdated(); const p = parseFloat(localStorage.getItem('pocketstudio.pos')||'0'); if (p > 0 && p < dur()) offset = p; }
+  else showUI();
+}
+function removeTrack(id){
+  stop(); detachLive(id); tracks = tracks.filter(t => t.id !== id); S.tracks = S.tracks.filter(t => t.id !== id);
+  IDB.del('tk:'+id).catch(() => {}); save(); offset = 0; tracksUpdated();
+}
+let peakTimer = null;
+function trackChanged(){ applyTracks(); save(); if (buf) scheduleMeasure(); clearTimeout(peakTimer); peakTimer = setTimeout(computePeaks, 250); }
+function renderTracks(){
+  const box = $('#trackList'); box.innerHTML = '';
+  S.tracks.forEach(t => {
+    if (!tracks.find(x => x.id === t.id)) return;
+    const d = document.createElement('div'); d.className = 'band';
+    d.innerHTML = '<div class="row"><h3 class="tn" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></h3><div style="display:flex;gap:6px;flex:none"><button class="chip ms" data-k="mute" aria-label="Mute">M</button><button class="chip ms" data-k="solo" aria-label="Solo">S</button></div></div><select class="role" style="margin-top:8px"></select><div class="tc"></div><details><summary class="muted" style="padding:6px 0;cursor:pointer">More: brightness, warmth, reverb</summary><div class="tc2"></div><button class="btn rm" style="margin-top:4px">Remove track</button></details>';
+    d.querySelector('.tn').textContent = t.name;
+    const sel = d.querySelector('.role');
+    Object.entries(ROLES).forEach(([k,v]) => { const o = document.createElement('option'); o.value = k; o.textContent = v.label; sel.appendChild(o); });
+    sel.value = t.role;
+    const rows = [];
+    sel.onchange = () => { t.role = sel.value; const P = ROLES[t.role]; t.warmth = P.warm; t.verb = P.verb; rows.forEach(r => r.sync()); trackChanged(); };
+    d.querySelectorAll('.ms').forEach(b => { const k = b.dataset.k; b.classList.toggle('on', !!t[k]); b.onclick = () => { t[k] = !t[k]; renderTracks(); trackChanged(); }; });
+    const tc = d.querySelector('.tc'), tc2 = d.querySelector('.tc2'), o = {local:true, onchange:trackChanged};
+    rows.push(ctl(tc, Object.assign({label:'Volume', min:-24, max:6, step:0.5, get:()=>t.vol, set:v=>t.vol=v, fmt:fdb, def:0}, o)));
+    rows.push(ctl(tc, Object.assign({label:'Pan', min:-1, max:1, step:0.05, get:()=>t.pan, set:v=>t.pan=v, fmt:v=>Math.abs(v)<0.03?'Centre':(v<0?'L ':'R ')+Math.round(Math.abs(v)*100), def:0}, o)));
+    rows.push(ctl(tc2, Object.assign({label:'Brightness', min:-6, max:6, step:0.5, get:()=>t.bright, set:v=>t.bright=v, fmt:fdb, def:0}, o)));
+    rows.push(ctl(tc2, Object.assign({label:'Warmth', min:0, max:100, step:1, get:()=>t.warmth, set:v=>t.warmth=Math.round(v), fmt:v=>Math.round(v)+'%', def:ROLES[t.role].warm}, o)));
+    rows.push(ctl(tc2, Object.assign({label:'Reverb', min:0, max:50, step:1, get:()=>t.verb, set:v=>t.verb=v, fmt:v=>Math.round(v)+'%', def:ROLES[t.role].verb}, o)));
+    d.querySelector('.rm').onclick = () => removeTrack(t.id);
+    box.appendChild(d);
+  });
+}
+function showUI(){
+  const multi = S.mode === 'multi', has = !!buf;
+  document.querySelectorAll('#modeSw button').forEach(b => b.classList.toggle('on', b.dataset.m === S.mode));
+  $('#empty').classList.toggle('hidden', has); $('#app').classList.toggle('hidden', !has); $('#dock').classList.toggle('hidden', !has);
+  $('#tracksCard').classList.toggle('hidden', !multi);
+  $('#loadBtn').textContent = multi ? '+ Add tracks' : 'Load track';
+  $('#emptyTitle').textContent = multi ? 'Add your separate tracks' : 'Load a finished mix';
+  $('#emptySub').textContent = multi ? 'Beat, lead vocal, backing vocals… exported from the same start point so they line up.' : 'WAV or MP3. Everything stays on this device.';
+  $('#loadBtn2').textContent = multi ? 'Choose tracks' : 'Choose file';
+  $('#oLabel').textContent = multi ? 'Raw mix' : 'Original';
+  $('#abA').textContent = multi ? 'Raw' : 'Original';
+}
+async function setMode(m){
+  if (m === S.mode) return;
+  stop(); savePos(); offset = 0;
+  if (S.mode === 'multi'){ tracks.forEach(t => detachLive(t.id)); tracks = []; }
+  buf = null; S.mode = m; save(); origL = origP = procL = procP = NaN; peaks = null; showUI(); readouts();
+  if (m === 'multi') await restoreTracks(); else await restoreTrack();
+}
+const pick = () => { ensureCtx(); (S.mode === 'multi' ? $('#files') : $('#file')).click(); };
 
 /* ---------- transport ---------- */
-const pos = () => playing ? Math.min(buf.duration, offset + ctx.currentTime - startAt) : offset;
+const pos = () => playing ? clamp(offset + ctx.currentTime - startAt, 0, dur()) : offset;
 function play(){
   if (!buf) return; ensureCtx(); ctx.resume();
-  if (offset >= buf.duration - 0.05) offset = 0;
-  const s = ctx.createBufferSource(); s.buffer = buf; s.connect(live.in); s.connect(origGain);
-  s.onended = () => { if (src === s && playing){ playing = false; offset = 0; src = null; uiPlay(); } };
-  s.start(0, offset); src = s; startAt = ctx.currentTime; playing = true; uiPlay();
+  if (offset >= dur() - 0.05) offset = 0;
+  const list = [], at = ctx.currentTime + 0.03;
+  if (S.mode === 'multi'){
+    tracks.forEach(tr => { const L = liveT.get(tr.id); if (!L || offset >= tr.buf.duration) return;
+      const s = ctx.createBufferSource(); s.buffer = tr.buf; s.connect(L.n.in); s.connect(L.r.in); s.start(at, offset); list.push(s); });
+  } else { const s = ctx.createBufferSource(); s.buffer = buf; s.connect(live.in); s.connect(origGain); s.start(at, offset); list.push(s); }
+  srcs = list; startAt = at; playing = true; uiPlay();
 }
-function stop(){ if (src){ const s = src; src = null; try { s.stop(); } catch(e){} } if (playing){ offset = pos(); } playing = false; uiPlay(); }
-function pause(){ if (!playing) return; offset = pos(); const s = src; src = null; playing = false; try { s.stop(); } catch(e){} uiPlay(); }
-function seek(t){ const was = playing; if (was) pause(); offset = clamp(t, 0, buf.duration); if (was) play(); }
+function killSrcs(){ srcs.forEach(s => { try { s.stop(); } catch(e){} }); srcs = []; }
+function stop(){ if (playing) offset = pos(); killSrcs(); playing = false; uiPlay(); }
+function pause(){ if (!playing) return; offset = pos(); killSrcs(); playing = false; uiPlay(); }
+function seek(t){ const was = playing; if (was) pause(); offset = clamp(t, 0, dur()); if (was) play(); }
 function uiPlay(){ $('#playBtn').textContent = playing ? '❚❚' : '▶'; }
 function updateAB(){
   if (!ctx) return;
@@ -452,7 +632,8 @@ async function measure(){
   if (measuring){ again = true; return; }
   measuring = true;
   do { again = false; stale = true; readouts();
-    const m = await measureProcessed(buf); procL = m.lufs; procP = m.peak;
+    if (S.mode === 'multi'){ const o = await measureOriginal(); origL = o.lufs; origP = o.peak; }
+    const m = await measureProcessed(); procL = m.lufs; procP = m.peak;
   } while (again);
   measuring = false; stale = false; readouts(); updateAB();
 }
@@ -472,7 +653,7 @@ async function autoMaster(){
   autoBusy = true; busy('Auto-mastering…');
   S.lim.on = true; S.out = Math.min(S.out, 0);
   for (let i=0;i<5;i++){
-    const m = await measureProcessed(buf), L = m.lufs, d = S.target - L;
+    const m = await measureProcessed(), L = m.lufs, d = S.target - L;
     procL = L; procP = m.peak;
     if (Math.abs(d) < 0.3) break;
     const nd = clamp(S.lim.drive + d, -12, 24);
@@ -517,7 +698,7 @@ async function doExport(){
   busy('Rendering master…');
   try {
     const rate = +$('#xRate').value, bits = +$('#xBits').value;
-    const r = await renderProcessed(buf, rate);
+    const r = await renderProcessed(rate);
     const L = await measureLUFS(r), P = peakDb(r); procL = L; procP = P; stale = false; readouts();
     const name = ($('#xName').value.trim() || fileBase+'_master').replace(/[^\w\- .]/g,'_') + '.wav';
     const blob = encodeWav(r, bits);
@@ -563,9 +744,11 @@ function ctl(parent, o){
   const fromS = s => o.log ? o.min*Math.pow(o.max/o.min, s/1000) : +s;
   if (o.log){ r.min=0; r.max=1000; r.step=1; } else { r.min=o.min; r.max=o.max; r.step=o.step; }
   row.sync = () => { r.value = toS(o.get()); out.textContent = o.fmt(o.get()); };
-  r.addEventListener('input', () => { o.set(+(+fromS(r.value)).toFixed(3)); out.textContent = o.fmt(o.get()); changed(); });
-  r.addEventListener('dblclick', () => { if (o.def !== undefined){ o.set(o.def); row.sync(); changed(); } });
-  row.sync(); (typeof parent==='string' ? $(parent) : parent).appendChild(row); controls.push(row);
+  const done = o.onchange || changed;
+  r.addEventListener('input', () => { o.set(+(+fromS(r.value)).toFixed(3)); out.textContent = o.fmt(o.get()); done(); });
+  r.addEventListener('dblclick', () => { if (o.def !== undefined){ o.set(o.def); row.sync(); done(); } });
+  row.sync(); (typeof parent==='string' ? $(parent) : parent).appendChild(row); if (!o.local) controls.push(row);
+  return row;
 }
 const switches = [];
 function sw(sel, get, set){ const b = $(sel); b.sync = () => b.setAttribute('aria-pressed', get()); b.onclick = () => { set(!get()); b.sync(); changed(); }; b.sync(); switches.push(b); }
@@ -676,7 +859,7 @@ function renderMine(){
     c.textContent = '★ ' + p.name; const x = document.createElement('span'); x.className = 'x'; x.textContent = '✕'; c.appendChild(x);
     c.onclick = e => {
       if (e.target === x){ const a = loadMine(); a.splice(i,1); saveMine(a); renderMine(); return; }
-      S = Object.assign(clone(DEFAULTS), clone(p.s)); S.genre = '★'+p.name; syncAll(); changed(true); if (buf) autoMaster();
+      S = Object.assign(clone(DEFAULTS), clone(p.s), {tracks: S.tracks, mode: S.mode}); S.genre = '★'+p.name; syncAll(); changed(true); if (buf) autoMaster();
     };
     c.classList.toggle('on', S.genre === '★'+p.name); box.appendChild(c);
   });
@@ -688,16 +871,21 @@ let peaks = null;
 function sizeCanvases(){ for (const c of [$('#wave'), $('#eq')]){ c.width = Math.max(1, c.clientWidth*dpr); c.height = Math.max(1, c.clientHeight*dpr); } if (buf) computePeaks(); }
 function computePeaks(){
   const W = $('#wave').width; if (!buf || !W) return;
-  const a = buf.getChannelData(0), b = buf.getChannelData(1), step = Math.max(1, Math.floor(buf.length/W)), stride = Math.max(1, step>>6);
+  // one mix: both channels at 0.5; tracks: each track's first channel at its fader level
+  const srcList = S.mode === 'multi'
+    ? tracks.map(tr => { const t = tset(tr.id); return [tr.buf.getChannelData(0), t && audible(t) ? dB(t.vol) : 0]; })
+    : [[buf.getChannelData(0), 0.5], [buf.getChannelData(1), 0.5]];
+  if (!srcList.length) return;
+  const len = Math.max(...srcList.map(s => s[0].length)), step = Math.max(1, Math.floor(len/W)), stride = Math.max(1, step>>6);
   peaks = new Float32Array(W*2);
-  for (let x=0;x<W;x++){ let mn=0, mx=0; const st=x*step, en=Math.min(buf.length, st+step);
-    for (let i=st;i<en;i+=stride){ const v=(a[i]+b[i])*0.5; if (v<mn) mn=v; if (v>mx) mx=v; }
+  for (let x=0;x<W;x++){ let mn=0, mx=0; const st=x*step, en=Math.min(len, st+step);
+    for (let i=st;i<en;i+=stride){ let v=0; for (const [d,g] of srcList) if (i < d.length) v += d[i]*g; if (v<mn) mn=v; if (v>mx) mx=v; }
     peaks[2*x]=mn; peaks[2*x+1]=mx; }
 }
 function drawWave(){
   const c = $('#wave'), g = c.getContext('2d'), W = c.width, H = c.height; g.clearRect(0,0,W,H);
   if (!peaks || !buf) return;
-  const px = pos()/buf.duration*W, mid = H/2;
+  const px = pos()/dur()*W, mid = H/2;
   for (let x=0;x<W;x++){ g.fillStyle = x < px ? '#5b4bff' : '#c9c6f5'; const y1 = mid - peaks[2*x+1]*mid*0.95, y2 = mid - peaks[2*x]*mid*0.95; g.fillRect(x, y1, 1, Math.max(1, y2-y1)); }
   g.fillStyle = '#1d1d1f'; g.fillRect(px-dpr, 0, 2*dpr, H);
 }
@@ -737,7 +925,8 @@ function meters(){
   $('#mtL').style.width = w+'%'; $('#mtR').style.width = w+'%';
 }
 function frame(){
-  if (buf){ drawWave(); $('#time').textContent = fmtT(pos())+' / '+fmtT(buf.duration); }
+  if (buf){ if (playing && pos() >= dur() - 0.01){ killSrcs(); playing = false; offset = 0; uiPlay(); }
+    drawWave(); $('#time').textContent = fmtT(pos())+' / '+fmtT(dur()); }
   if ($('#p-eq').classList.contains('on')) drawEQ();
   meters(); requestAnimationFrame(frame);
 }
@@ -745,8 +934,11 @@ let busyOn = false;
 function busy(t){ $('#busy').classList.toggle('hidden', !t); if (t) $('#busyT').textContent = t; }
 
 /* ---------- events ---------- */
-['#loadBtn','#loadBtn2'].forEach(s => $(s).onclick = () => { ensureCtx(); $('#file').click(); });
+['#loadBtn','#loadBtn2'].forEach(s => $(s).onclick = pick);
+$('#addTracks').onclick = () => { ensureCtx(); $('#files').click(); };
 $('#file').onchange = e => { const f = e.target.files[0]; if (f) loadFile(f); e.target.value = ''; };
+$('#files').onchange = e => { const fs = [...e.target.files]; if (fs.length) addTracks(fs); e.target.value = ''; };
+document.querySelectorAll('#modeSw button').forEach(b => b.onclick = () => setMode(b.dataset.m));
 $('#playBtn').onclick = () => playing ? pause() : play();
 $('#abA').onclick = () => { ab = 'A'; updateAB(); };
 $('#abB').onclick = () => { ab = 'B'; updateAB(); };
@@ -754,7 +946,7 @@ $('#autoBtn').onclick = autoMaster;
 $('#mStat').onclick = () => { if (buf && stale && !measuring) measure(); };
 $('#savePreset').onclick = () => {
   const name = $('#presetName').value.trim(); if (!name){ $('#presetName').focus(); return; }
-  const a = loadMine().filter(p => p.name !== name); S.genre = '★'+name; a.push({name, s: clone(S)}); saveMine(a);
+  const a = loadMine().filter(p => p.name !== name); S.genre = '★'+name; const snap = clone(S); delete snap.tracks; delete snap.mode; a.push({name, s: snap}); saveMine(a);
   $('#presetName').value = ''; renderMine(); syncAll(); save();
 };
 $('#xBtn').onclick = doExport;
@@ -765,7 +957,7 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   sizeCanvases();
 });
 const wv = $('#wave');
-const seekEv = e => { if (!buf) return; const r = wv.getBoundingClientRect(); seek((e.clientX - r.left)/r.width*buf.duration); };
+const seekEv = e => { if (!buf) return; const r = wv.getBoundingClientRect(); seek((e.clientX - r.left)/r.width*dur()); };
 wv.addEventListener('pointerdown', seekEv);
 window.addEventListener('resize', sizeCanvases);
 document.addEventListener('keydown', e => { if (e.code==='Space' && buf && e.target.tagName!=='INPUT'){ e.preventDefault(); playing ? pause() : play(); } });
@@ -773,8 +965,9 @@ document.addEventListener('keydown', e => { if (e.code==='Space' && buf && e.tar
 buildUI();
 try { ensureCtx(); } catch(e){}
 sizeCanvases(); requestAnimationFrame(frame);
-restoreTrack();
-window.__ps = { zipOne, get S(){return S;}, renderProcessed, measureLUFS, peakDb, encodeWav, autoMaster, loadBuffer: async (b, name) => { ensureCtx(); buf = toStereo(b); fileBase = name; $('#fname').textContent = name; $('#empty').classList.add('hidden'); $('#app').classList.remove('hidden'); $('#dock').classList.remove('hidden'); sizeCanvases(); computePeaks(); origL = await measureLUFS(buf); origP = peakDb(buf); readouts(); await measure(); }, get state(){ return {origL, origP, procL, procP, stale}; } };
+showUI();
+if (S.mode === 'multi') restoreTracks(); else restoreTrack();
+window.__ps = { zipOne, get S(){return S;}, renderProcessed, measureLUFS, peakDb, encodeWav, autoMaster, addTracks, setMode, get tracks(){ return tracks; }, loadBuffer: async (b, name) => { ensureCtx(); buf = toStereo(b); fileBase = name; $('#fname').textContent = name; showUI(); sizeCanvases(); computePeaks(); origL = await measureLUFS(buf); origP = peakDb(buf); readouts(); await measure(); }, get state(){ return {origL, origP, procL, procP, stale}; } };
 </script>
 </body>
 </html>
